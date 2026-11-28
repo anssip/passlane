@@ -63,7 +63,8 @@ pub fn recovery_key_from_prompt() -> Result<ChallengeFactor, Error> {
         "Enter the backed-up HMAC-SHA1 secret (hex) of the enrolled factor",
         Some(
             "A hardware key: the 40 hex characters its slot was programmed with. A phone-held \
-             key: the secret printed on its recovery sheet.",
+             key: the secret printed on its recovery sheet — bare hex, or the 'passlane-vkey:…' \
+             value a scan of its QR gives.",
         ),
     ));
     let (factor, note) = recovery_factor(&secret)?;
@@ -81,7 +82,13 @@ pub fn recovery_key_from_prompt() -> Result<ChallengeFactor, Error> {
 /// another tool may have a secret of another length, and recovery must not
 /// lock it out. A secret that is not hex at all is rejected here, before
 /// the master password is asked for.
+///
+/// A secret entered by scanning the recovery sheet's QR may arrive as the
+/// versioned payload (`passlane-vkey:v=1;k=<hex>`, passlane#48's reserved
+/// format) rather than bare hex; the secret it carries recovers exactly
+/// the same (passlane#88).
 fn recovery_factor(secret: &str) -> Result<(ChallengeFactor, Option<String>), Error> {
+    let secret = crate::phone_key::sheet::unwrap_sheet_payload(secret);
     match ChallengeFactor::from_secret_hex(secret) {
         Ok(factor) => Ok((factor, None)),
         Err(not_a_key) => match ChallengeFactor::from_existing_secret_hex(secret) {
@@ -134,6 +141,34 @@ mod tests {
             answers_with(&factor),
             keepass_ng::ChallengeResponseKey::LocalChallenge(SECRET.to_string())
         );
+    }
+
+    #[test]
+    fn a_scanned_sheet_payload_recovers_like_the_bare_secret() {
+        // The recovery sheet's QR, scanned and pasted (passlane#88): the
+        // versioned payload carries the same secret, recovered the same.
+        let wrapped = format!("passlane-vkey:v=1;k={SECRET}");
+        let (factor, note) = recovery_factor(&wrapped).unwrap();
+        assert!(
+            note.is_none(),
+            "a 40-hex secret inside the payload is not unusual: {note:?}"
+        );
+        assert_eq!(
+            answers_with(&factor),
+            keepass_ng::ChallengeResponseKey::LocalChallenge(SECRET.to_string())
+        );
+        // Whitespace around either shape is tolerated as ever.
+        let (factor, _) = recovery_factor(&format!("  {wrapped}\n")).unwrap();
+        assert_eq!(
+            answers_with(&factor),
+            keepass_ng::ChallengeResponseKey::LocalChallenge(SECRET.to_string())
+        );
+        // A payload whose secret is not 40 hex falls through to the
+        // recovery rules: used with the note, like the bare form.
+        let (_, note) =
+            recovery_factor(&format!("passlane-vkey:v=1;k={}", "00".repeat(16))).unwrap();
+        let note = note.expect("the unusual length is reported");
+        assert!(note.contains("32 characters"), "{note}");
     }
 
     #[test]

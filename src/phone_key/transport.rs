@@ -27,6 +27,7 @@ use passlane_approval::message::Operation;
 use passlane_core::vault::entities::Error;
 use zeroize::Zeroizing;
 
+use super::sheet::looks_like_sheet_secret;
 use super::{Answer, AnswerOrigin, PhoneRequest, ResponseError, ResponseSource};
 use crate::approvals::pending::{PendingStore, RequestKind, RequestState};
 use crate::approvals::{self, ApproveOutcome, Disposition, EmittedRequest, RequestTarget};
@@ -109,6 +110,10 @@ pub(crate) trait Terminal: Send + Sync {
     fn show(&self, shown: &Shown<'_>);
     /// The response pasted at the prompt. `None` cancels.
     fn read_response(&self, prompt: &str) -> Option<String>;
+    /// Guidance for the person at the terminal that is not a prompt:
+    /// shown between pastes, while the prompt stays live (a paste that
+    /// is a recovery-sheet secret, passlane#88).
+    fn note(&self, message: &str);
     /// One yes/no question (the deposit-offer). A terminal that cannot
     /// ask answers no.
     fn confirm(&self, question: &str) -> bool;
@@ -168,6 +173,12 @@ impl Terminal for RealTerminal {
         }
     }
 
+    fn note(&self, message: &str) {
+        // stderr, like every other guidance for the person at the
+        // terminal: stdout stays parseable for agents.
+        eprintln!("{message}");
+    }
+
     fn confirm(&self, question: &str) -> bool {
         // Default no: extending an approval's reach past the command that
         // asked for it is an affirmative act (passlane#77). A prompt that
@@ -181,6 +192,18 @@ impl Terminal for RealTerminal {
 
 fn short(rid: &str) -> &str {
     &rid[..rid.len().min(8)]
+}
+
+/// What to tell the person who pasted a recovery-sheet secret at a
+/// response prompt (passlane#88): the paste is not malformed, it is the
+/// wrong string for this prompt — the secret's destination is the phone,
+/// never here. Shown as a note while the prompt stays live; the next
+/// paste can be the response the prompt waits for. Never echoes the
+/// pasted secret: it is key material.
+fn sheet_secret_guidance() -> &'static str {
+    "That looks like a recovery-sheet secret (40 hex characters), not an approval response. It \
+     belongs on the phone: the enrollment's type-the-secret-back step, or a recovery re-import. \
+     This prompt wants the response the phone app copies after you approve."
 }
 
 /// The message that ends the command after one rejected paste
@@ -426,31 +449,54 @@ impl LinkTransport {
     /// reason and the re-run guidance instead of re-prompting — a second
     /// prompt for the same request invites pasting the same dead blob
     /// again, which is exactly what the retry loop used to produce.
+    ///
+    /// One exception (passlane#88): a paste that is a recovery-sheet
+    /// secret is not a dead blob, it is the wrong *kind* of string — the
+    /// natural mixup when both ends of the ceremony paste long opaque
+    /// values — so it is refused with guidance naming the phone as the
+    /// secret's destination, and the prompt stays live: nothing was
+    /// spent, and the next paste can be the response this prompt wants.
     fn answered_at_the_terminal(
         &self,
         request: &PhoneRequest,
         emitted: &EmittedRequest,
     ) -> Result<Answer, ResponseError> {
-        // No prompt once the request's answers can no longer be redeemed:
-        // there is nothing a paste could still land in. That is the
-        // total-lifetime bound, not the request's expiry — an in-time
-        // decision stays redeemable past it (SPEC §4, passlane#73).
-        if crate::approvals::now_secs() >= emitted.redeem_until {
-            return Err(ResponseError::Unavailable(format!(
-                "request {}… ({}) expired before a response was pasted; re-run the command to \
-                 ask again",
-                short(&emitted.rid),
-                request.describe()
-            )));
-        }
         let prompt = format!(
             "Paste the approval response for {} (leave empty to cancel)",
             request.describe()
         );
-        let Some(blob) = self.terminal.read_response(&prompt) else {
-            return Err(ResponseError::Unavailable(
-                "cancelled at the terminal: no response was given".into(),
-            ));
+        let blob = loop {
+            // No prompt — the first, or any after a guided refusal —
+            // once the request's answers can no longer be redeemed:
+            // there is nothing a paste could still land in, and a
+            // person who keeps pasting the sheet secret must be told
+            // the request is dead instead of being re-prompted forever.
+            // That is the total-lifetime bound, not the request's
+            // expiry — an in-time decision stays redeemable past it
+            // (SPEC §4, passlane#73).
+            if crate::approvals::now_secs() >= emitted.redeem_until {
+                return Err(ResponseError::Unavailable(format!(
+                    "request {}… ({}) expired before a response was pasted; re-run the command \
+                     to ask again",
+                    short(&emitted.rid),
+                    request.describe()
+                )));
+            }
+            // A paste is secret material until recognized otherwise — a
+            // recovery-sheet secret is the vault's key — so it is
+            // zeroized: a refused paste is scrubbed on retry, a
+            // verified one at scope exit, and neither lingers in freed
+            // memory (the recovery prompt's own protection).
+            let Some(blob) = self.terminal.read_response(&prompt).map(Zeroizing::new) else {
+                return Err(ResponseError::Unavailable(
+                    "cancelled at the terminal: no response was given".into(),
+                ));
+            };
+            if looks_like_sheet_secret(&blob) {
+                self.terminal.note(sheet_secret_guidance());
+                continue;
+            }
+            break blob;
         };
         // The response must answer the request this command emitted, not
         // any other pending one — and that is checked from the
@@ -795,6 +841,8 @@ pub(crate) mod tests {
     struct ScriptedTerminal {
         shown: Mutex<Vec<ShownRecord>>,
         prompts: AtomicUsize,
+        /// Guidance shown between pastes (passlane#88's notes).
+        notes: Mutex<Vec<String>>,
         confirmations: AtomicUsize,
         confirm_answers: Mutex<std::collections::VecDeque<bool>>,
         on_show: Mutex<Option<OnShow>>,
@@ -811,6 +859,7 @@ pub(crate) mod tests {
             Self {
                 shown: Mutex::new(Vec::new()),
                 prompts: AtomicUsize::new(0),
+                notes: Mutex::new(Vec::new()),
                 confirmations: AtomicUsize::new(0),
                 confirm_answers: Mutex::new(std::collections::VecDeque::new()),
                 on_show: Mutex::new(on_show),
@@ -831,6 +880,11 @@ pub(crate) mod tests {
         /// (passlane#72) is asserted against this.
         fn prompts(&self) -> usize {
             self.prompts.load(Ordering::SeqCst)
+        }
+
+        /// The guidance shown between pastes (passlane#88's notes).
+        fn notes(&self) -> Vec<String> {
+            self.notes.lock().unwrap().clone()
         }
 
         /// How many times the deposit-offer was made (passlane#77).
@@ -861,6 +915,10 @@ pub(crate) mod tests {
                     .last()
                     .expect("a paste is read only after a request is shown"),
             )
+        }
+
+        fn note(&self, message: &str) {
+            self.notes.lock().unwrap().push(message.to_string());
         }
 
         fn confirm(&self, _question: &str) -> bool {
@@ -1015,6 +1073,10 @@ pub(crate) mod tests {
 
     const ANSWER: [u8; 20] = [0x77; 20];
 
+    /// The recovery-sheet secret of passlane#88's desk verification: what
+    /// a photograph of the sheet's QR yields, pasted bare.
+    const SHEET_SECRET: &str = "7241754c592f2bcee9ced8b12e5966d8a967db12";
+
     /// A terminal that pastes whatever `paste` decides, as the page would.
     fn pasting(
         paste: impl Fn(&PageKeys, &ShownRecord) -> Option<String> + Send + Sync + 'static,
@@ -1136,6 +1198,124 @@ pub(crate) mod tests {
         assert_eq!(rig.terminal().prompts(), 1);
         // Nothing was released: a bad paste is not a decision, so the
         // request is still only pending until it expires.
+        assert_eq!(rig.pending()[0].state, RequestState::Pending);
+    }
+
+    #[test]
+    fn interactive_a_sheet_secret_paste_is_guided_and_the_prompt_stays_live() {
+        // The desk-verification trap (passlane#88): the recovery sheet's
+        // secret, photographed and pasted at the response prompt — bare,
+        // then as the versioned payload a scan of a versioned QR yields.
+        // Each paste is refused with guidance naming the phone as the
+        // secret's destination, the prompt stays live, and the response
+        // the prompt actually wants still works: nothing was spent on
+        // the refusals.
+        let paste = Arc::new(AtomicUsize::new(0));
+        let rig = Rig::new(
+            true,
+            false,
+            pasting({
+                let paste = paste.clone();
+                move |keys, shown| match paste.fetch_add(1, Ordering::SeqCst) {
+                    0 => Some(SHEET_SECRET.into()),
+                    1 => Some(format!("passlane-vkey:v=1;k={SHEET_SECRET}")),
+                    _ => Some(page_answer(keys, shown, Some(ANSWER))),
+                }
+            }),
+        );
+        let answer = rig.ask(Operation::Unlock).unwrap();
+        assert_eq!(answer.response.as_slice(), ANSWER);
+        assert_eq!(answer.origin, AnswerOrigin::LinkTransport);
+
+        // The prompt stayed live through both refusals.
+        assert_eq!(rig.terminal().prompts(), 3);
+        // Each was answered with the guidance, naming the phone as the
+        // secret's destination — and never echoing the secret itself.
+        let notes = rig.terminal().notes();
+        assert_eq!(notes.len(), 2);
+        for note in &notes {
+            assert!(note.contains("recovery-sheet secret"), "{note}");
+            assert!(note.contains("It belongs on the phone"), "{note}");
+            assert!(
+                note.contains(
+                    "the enrollment's type-the-secret-back step, or a recovery \
+                     re-import"
+                ),
+                "{note}"
+            );
+            assert!(
+                note.contains(
+                    "This prompt wants the response the phone app copies after you approve"
+                ),
+                "{note}"
+            );
+            assert!(
+                !note.contains(SHEET_SECRET),
+                "the secret is never echoed: {note}"
+            );
+        }
+        // The refusals spent nothing: one request, consumed by the one
+        // real response — the sheet pastes left it untouched.
+        let pending = rig.pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].state, RequestState::Consumed);
+    }
+
+    #[test]
+    fn interactive_sheet_secret_guidance_still_cancels() {
+        // The live prompt is cancellable as ever: an empty paste after
+        // the guidance ends the command, and nothing was spent.
+        let paste = Arc::new(AtomicUsize::new(0));
+        let rig = Rig::new(
+            true,
+            false,
+            pasting({
+                let paste = paste.clone();
+                move |_, _| match paste.fetch_add(1, Ordering::SeqCst) {
+                    0 => Some(format!("passlane-vkey:v=1;k={SHEET_SECRET}")),
+                    _ => None,
+                }
+            }),
+        );
+        let err = rig.ask(Operation::Unlock).unwrap_err();
+        assert!(
+            matches!(err, ResponseError::Unavailable(ref m) if m.contains("cancelled")),
+            "{err:?}"
+        );
+        assert_eq!(rig.terminal().prompts(), 2);
+        assert_eq!(rig.terminal().notes().len(), 1);
+        assert_eq!(rig.pending()[0].state, RequestState::Pending);
+    }
+
+    #[test]
+    fn interactive_a_genuinely_malformed_envelope_keeps_the_generic_error() {
+        // passlane#88's other half: a paste that decodes as an envelope's
+        // transport but has the wrong magic is still a dead blob — the
+        // generic verifier reason, one paste one verdict, no re-prompt.
+        // (Forty-four hex characters: not the sheet's forty, so the sheet
+        // guidance does not claim it, but valid base64url — the shape
+        // that produced "bad magic" in the wild.)
+        let blob = "ab".repeat(22);
+        let rig = Rig::new(true, false, pasting(move |_, _| Some(blob.clone())));
+        let err = rig.ask(Operation::Save).unwrap_err();
+        let ResponseError::Unavailable(message) = &err else {
+            panic!("{err:?}")
+        };
+        assert!(message.contains("not accepted"), "{message}");
+        assert!(message.contains("bad magic"), "{message}");
+        assert!(
+            message.contains("Re-run the command to ask again"),
+            "{message}"
+        );
+        assert_eq!(
+            rig.terminal().prompts(),
+            1,
+            "one paste, one verdict — no guidance loop"
+        );
+        assert!(
+            rig.terminal().notes().is_empty(),
+            "the sheet guidance is not shown: {message}"
+        );
         assert_eq!(rig.pending()[0].state, RequestState::Pending);
     }
 
