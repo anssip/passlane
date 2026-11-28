@@ -190,14 +190,15 @@ export function newKeyRecord(vaultId, vaultName, hmacKey, now = Date.now()) {
 //    enrollment's write won, or the CLI refused to save over a replaced
 //    file), so the proof is the first unlock — one whose challenge is
 //    the enrollment's own promotes the staged key (that seed is only on
-//    the file the enrollment's write left); any other unlock answers
+//    the file the enrollment's write left); any other request answers
 //    with the held key and drops the staged one (the vault demonstrably
-//    still opens with the old one);
-//  - a save answered with a staged key promotes it (the pre-passlane#89
-//    CLI's second approval, kept for CLIs from before the change).
+//    still opens with the old one).
 //
-// An aborted ceremony — a declined replacement, a failed read-back, a
-// cancelled passkey — therefore never destroys a working factor, and
+// Every enrollment challenge is therefore write-bound (the app has never
+// been released, so no pre-#89 CLI's standing-seed enrollments exist), and
+// no request promotes a staged key except the unlock that proves its
+// write. An aborted ceremony — a declined replacement, a failed
+// read-back, a cancelled passkey — never destroys a working factor, and
 // neither does a losing enrollment: the held key answers until an
 // unlock's challenge proves the replacement's write landed.
 
@@ -217,8 +218,10 @@ export function stageKey(record, vaultId, keyRecord) {
   return { ...record, staged: { ...(record.staged ?? {}), [vaultId]: keyRecord } };
 }
 
-/** Promote the staged key to the vault's held key: after it answered a
- *  save, the vault needs it. Bound to `expectedId` — the generation the
+/** Promote the staged key to the vault's held key: the request that
+ *  answered with it proved its write — an unlock whose challenge is the
+ *  key's own enrollment challenge, or the first enrollment's answer
+ *  when no key was held. Bound to `expectedId` — the generation the
  *  answer was computed with: if another tab replaced the staged key in
  *  between, this leaves the newer one alone. Pure: returns the next
  *  record. */
@@ -263,26 +266,18 @@ export function dropStagedKey(record, vaultId, expectedId) {
  *
  * An unlock whose challenge is the staged key's own enrollment challenge
  * promotes it: under the one-approval enrollment (passlane#89) that
- * challenge is the KDF seed the re-key write used, so a file carrying it
- * is the file that write left — the enrollment's proof. Returns
+ * challenge is the KDF seed the re-key write generated, so a file
+ * carrying it is the file that write left — the enrollment's proof. A
+ * save never promotes anything: its challenge is a fresh seed that says
+ * nothing about any write, so the held key answers it — the vault was
+ * opened with that key, and the staged challenger's enrollment did not
+ * complete (there is no save approval that could complete it). Returns
  * `{ key, promote, dropStaged, stagedId }`, or `null` when this record
  * holds nothing that could answer.
  */
 export function keyDecision(record, body) {
   const held = heldKeyOf(record, body.vault_id);
   const staged = stagedKey(record, body.vault_id);
-  if (body.operation?.kind === "save") {
-    // A save arriving with a staged key present is an enrollment's own
-    // re-key approval — the pre-passlane#89 CLI's second approval, which
-    // a CLI from before the change still asks for (the current one
-    // re-keys inside the enroll_key approval and asks for no save).
-    // Any other command's save would have opened first, and that unlock
-    // dropped the staged key.
-    const key = staged ?? held;
-    return key
-      ? { key, promote: !!staged, dropStaged: false, stagedId: staged?.id ?? null }
-      : null;
-  }
   if (
     body.operation?.kind === "unlock" &&
     body.challenge &&

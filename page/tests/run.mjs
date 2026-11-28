@@ -304,18 +304,27 @@ if (process.argv.includes("--write-fixture")) {
     assert(!pk.stagedKey(record, VAULT), "pure: nothing staged in the input");
   });
 
-  pureTest("the enrollment's save answers with the staged key and promotes it", () => {
-    // The pre-passlane#89 CLI's second approval: a save arriving with a
-    // staged key is the enrollment's own re-key. The current CLI re-keys
-    // inside the enroll_key approval (see the test below), so this path
-    // only serves a CLI from before that change.
+  pureTest("a save is the held key's to answer, and promotes nothing (passlane#89)", () => {
+    // Under the one-approval enrollment there is no save approval: a
+    // save's challenge is a fresh seed that proves no write, so the
+    // held key answers it and a staged challenger is dropped — the save
+    // follows an open the held key answered, so the challenger's
+    // enrollment did not complete.
     const record = pk.stageKey({ rkid: "k1", keys: { [VAULT]: held } }, VAULT, staged);
     const which = pk.keyDecision(record, save);
-    assertEq(which.key, staged, "the staged key answers the save");
-    assertEq(which.promote, true, "and is promoted by it");
-    const next = pk.promoteStagedKey(record, VAULT, staged.id);
-    assertEq(pk.heldKeyOf(next, VAULT), staged, "the staged key is now held");
-    assert(!pk.stagedKey(next, VAULT), "nothing stays staged");
+    assertEq(which.key, held, "the held key answers the save");
+    assertEq(which.promote, false, "a save promotes nothing");
+    assertEq(which.dropStaged, true, "the challenger is dropped with it");
+    const next = pk.dropStagedKey(record, VAULT, which.stagedId);
+    assertEq(pk.heldKeyOf(next, VAULT), held, "the held key survives");
+  });
+
+  pureTest("a vault with only a staged key has nothing to answer a save with", () => {
+    // No key was ever held and the first enrollment's answer is what
+    // promotes; a staged key alone answers no save (the pre-#89 second
+    // approval is gone, and the app was never released with it).
+    const record = pk.stageKey({ rkid: "k1" }, VAULT, staged);
+    assertEq(pk.keyDecision(record, save), null, "a save is not a staged key's to answer");
   });
 
   pureTest("the first enrollment's answer promotes its key, and the next unlock is answerable (passlane#89)", () => {
@@ -427,20 +436,6 @@ if (process.argv.includes("--write-fixture")) {
     const which = pk.keyDecision(record, save);
     assertEq(which.key, held, "the held key answers");
     assertEq(which.promote, false, "nothing to promote");
-  });
-
-  pureTest("a vault with only a staged key has nothing to answer an unlock with", () => {
-    const record = pk.stageKey({ rkid: "k1" }, VAULT, staged);
-    assertEq(pk.keyDecision(record, unlock), null, "an unlock is not the staged key's to answer");
-  });
-
-  pureTest("the gate lets a staged key finish a first enrollment's save", () => {
-    // No held key yet: the enrollment created and staged one. Its save
-    // must be approvable — through the same rules the answer uses.
-    const record = pk.stageKey({ rkid: "k1" }, VAULT, staged);
-    const which = pk.keyDecision(record, save);
-    assertEq(which.key, staged, "the save is the staged key's to answer");
-    assertEq(which.promote, true, "and it is its promotion");
   });
 
   pureTest("a deny never carries an answer, however it was computed", () => {
