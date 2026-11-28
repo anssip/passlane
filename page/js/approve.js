@@ -220,8 +220,8 @@ export function challengeBytes(body) {
  * so the node tests cover the wiring decisions (the ceremony itself is
  * phonekey.js's, also tested).
  */
-export function phoneKeyGate(record, body) {
-  const which = keyDecision(record, body);
+export function phoneKeyGate(record, body, requestTs) {
+  const which = keyDecision(record, body, requestTs);
   const challenge = challengeBytes(body);
   if (body.operation.kind === "enroll_key") {
     return {
@@ -478,7 +478,7 @@ async function main() {
   // needs is prepared before any button works: without a held key (or
   // without a challenge) there is nothing to approve.
   if (phoneKeyRequest) {
-    const gate = phoneKeyGate(record, body);
+    const gate = phoneKeyGate(record, body, envelope.header.ts);
     const note = document.createElement("p");
     note.className = "note";
     note.textContent = gate.note;
@@ -602,7 +602,7 @@ async function main() {
           onlyWhenVacant: true,
         };
       } else if (decision === "allow" && phoneKeyRequest) {
-        const which = keyDecision(record, body);
+        const which = keyDecision(record, body, envelope.header.ts);
         if (which) {
           answerHex = toHex(await computeResponse(which.key.key, challengeBytes(body)));
           // The promotion this answer implies is persisted only after
@@ -640,8 +640,18 @@ async function main() {
         await mutateApprover(record.rkid, (current) => {
           if (!pendingTransition.promote) return current;
           return pendingTransition.onlyWhenVacant
-            ? promoteFirstStagedKey(current, body.vault_id, pendingTransition.key.id)
-            : promoteStagedKey(current, body.vault_id, pendingTransition.key.id);
+            ? promoteFirstStagedKey(
+                current,
+                body.vault_id,
+                pendingTransition.key.id,
+                envelope.header.ts
+              )
+            : promoteStagedKey(
+                current,
+                body.vault_id,
+                pendingTransition.key.id,
+                envelope.header.ts
+              );
         });
       }
       $("response").value = blob;

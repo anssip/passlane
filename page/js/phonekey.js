@@ -195,26 +195,31 @@ export function newKeyRecord(vaultId, vaultName, hmacKey, now = Date.now()) {
 //    request answers with the held key.
 //
 // Nothing else ever removes an outstanding generation — and promotion
-// itself does not delete what it displaces: a promoting request can be
-// stale (minted before a removal and a re-enrollment, decided within
-// its window after them), so the working key it displaces is demoted
-// to outstanding, where its own enrollment challenge re-promotes it
-// when a file carries that seed again. A request the held key answers
-// proves nothing about them — its own write may land moments later, and
-// a stale unlock minted before a removal and a re-enrollment can still
-// be approved after them — so the old "held-key unlock drops the staged
-// key" cleanup would destroy working replacements. A generation whose
-// write never landed is inert instead: its challenge is a seed no file
-// carries, so no request ever matches it, and it costs only the bytes
-// of its record. Staging appends for the same reason: two tabs'
-// enrollments answered out of order must both survive to their own
-// proofs, and displacing one would void the response it already
-// computed. Every enrollment challenge is write-bound (the app has
-// never been released, so no pre-#89 CLI's standing-seed enrollments
-// exist), so an aborted ceremony — a declined replacement, a failed
-// read-back, a cancelled passkey — never destroys a working factor, and
-// neither does a losing, a displaced, or a deposed one: the held key
-// answers until an unlock's challenge proves another write landed.
+// itself is guarded and non-destructive. Guarded: a request carrying an
+// older seed was necessarily minted before any request carrying the
+// newer seed, so only a request minted *after* whatever promoted the
+// held key may depose it — a delayed approval of an old request
+// answers with its own generation (scoped to the seed it names, refused
+// by a CLI whose file has moved on) but cannot poison the held slot
+// with an obsolete key. Non-destructive: the deposed working key is
+// demoted to outstanding, where its own enrollment challenge re-promotes
+// it when a file carries that seed again. A request the held key
+// answers proves nothing about them — its own write may land moments
+// later, and a stale unlock minted before a removal and a re-enrollment
+// can still be approved after them — so the old "held-key unlock drops
+// the staged key" cleanup would destroy working replacements. A
+// generation whose write never landed is inert instead: its challenge
+// is a seed no file carries, so no request ever matches it, and it
+// costs only the bytes of its record. Staging appends for the same
+// reason: two tabs' enrollments answered out of order must both survive
+// to their own proofs, and displacing one would void the response it
+// already computed. Every enrollment challenge is write-bound (the app
+// has never been released, so no pre-#89 CLI's standing-seed
+// enrollments exist), so an aborted ceremony — a declined replacement,
+// a failed read-back, a cancelled passkey — never destroys a working
+// factor, and neither does a losing, a displaced, or a deposed one:
+// the held key answers until an unlock's challenge proves another
+// write landed.
 
 /** The outstanding enrollment generations for one vault, oldest first.
  *  A record written before the list shape carried at most one —
@@ -256,23 +261,27 @@ export function stageKey(record, vaultId, keyRecord) {
 /** Promote one outstanding generation to the vault's held key: the
  *  request that answered with it proved its write — an unlock whose
  *  challenge is the key's own enrollment challenge, or the first
- *  enrollment's answer when no key was held. The key it displaces is
- *  **demoted, never deleted**: a promoting request can be stale (minted
- *  before a removal and a re-enrollment, decided within its window
- *  after them), and the working key it displaces is the one the vault's
- *  next real open may need — its own enrollment challenge re-promotes
- *  it when a file carries that seed again. Bound to `expectedId` — the
- *  generation the answer was computed with: another generation is never
- *  moved by a decision about this one. Pure: returns the next record. */
-export function promoteStagedKey(record, vaultId, expectedId) {
+ *  enrollment's answer when no key was held. `requestTs` is that
+ *  request's mint timestamp in unix seconds (the envelope header's
+ *  `ts`), stamped as the key's `provenBy`: a promotion may depose a
+ *  held key only when this request is newer than whatever promoted the
+ *  held key — a request carrying an older seed was necessarily minted
+ *  before any request carrying the newer seed, so a stale approval
+ *  never poisons the held slot with an obsolete generation (the deposed
+ *  key is kept either way, demoted into the outstanding list: its own
+ *  seed re-promotes it when a file carries it again). Bound to
+ *  `expectedId` — the generation the answer was computed with. Pure:
+ *  returns the next record. */
+export function promoteStagedKey(record, vaultId, expectedId, requestTs) {
   const list = stagedKeys(record, vaultId);
   const found = list.find((k) => k.id === expectedId);
   if (!found) return record;
   const displaced = heldKeyOf(record, vaultId);
   const rest = list.filter((k) => k.id !== expectedId);
+  const promoted = { ...found, provenBy: requestTs };
   return {
     ...record,
-    keys: { ...(record.keys ?? {}), [vaultId]: found },
+    keys: { ...(record.keys ?? {}), [vaultId]: promoted },
     staged: withStagedList(record, vaultId, displaced ? [...rest, displaced] : rest),
   };
 }
@@ -281,11 +290,12 @@ export function promoteStagedKey(record, vaultId, expectedId) {
  *  only while the vault holds no key: a held key means another
  *  enrollment completed first (or an older one is still working), and
  *  this answer's write may still lose to it. The key then waits for the
- *  unlock whose challenge is its own. Bound to `expectedId` like
- *  [`promoteStagedKey`]. Pure. */
-export function promoteFirstStagedKey(record, vaultId, expectedId) {
+ *  unlock whose challenge is its own. `requestTs` is the enrollment
+ *  request's mint timestamp, the promotion's `provenBy`. Bound to
+ *  `expectedId` like [`promoteStagedKey`]. Pure. */
+export function promoteFirstStagedKey(record, vaultId, expectedId, requestTs) {
   if (heldKeyOf(record, vaultId)) return record;
-  return promoteStagedKey(record, vaultId, expectedId);
+  return promoteStagedKey(record, vaultId, expectedId, requestTs);
 }
 
 /**
@@ -294,26 +304,40 @@ export function promoteFirstStagedKey(record, vaultId, expectedId) {
  * so the node tests pin them. Enrollment requests are not answered from
  * here at all: their ceremony builds a key and stages it.
  *
- * An unlock whose challenge is an outstanding generation's own
- * enrollment challenge promotes it (demoting the held key, never
- * deleting it — the promoting request can be stale): under the
+ * `requestTs` is the request's mint timestamp (the envelope header's
+ * `ts`). An unlock whose challenge is an outstanding generation's own
+ * enrollment challenge is answered with that generation — under the
  * one-approval enrollment (passlane#89) that challenge is the KDF seed
  * the re-key write generated, so a file carrying it is the file that
- * write left. Anything else is the held key's to answer, and it proves
- * nothing about the outstanding generations, which stay exactly where
- * they are. Returns `{ key, promote }`, or `null` when this record
- * holds nothing that could answer.
+ * write left — and it promotes the generation unless a held key was
+ * proven by a newer request: a request carrying an older seed was
+ * necessarily minted earlier, so a delayed approval of it must not
+ * depose the working key. Anything else is the held key's to answer,
+ * and it proves nothing about the outstanding generations, which stay
+ * exactly where they are. Returns `{ key, promote }`, or `null` when
+ * this record holds nothing that could answer.
  */
-export function keyDecision(record, body) {
+export function keyDecision(record, body, requestTs) {
+  if (typeof requestTs !== "number") {
+    throw new Error("keyDecision needs the request's mint timestamp (the envelope header's ts)");
+  }
   const held = heldKeyOf(record, body.vault_id);
   if (body.operation?.kind === "unlock" && body.challenge) {
-    // The generation whose write is on the file, proven: the unlock's
-    // seed is the seed the enrollment's re-key used, so the vault needs
-    // this key now — and only this evidence ever promotes one.
+    // The generation whose write is on the file the request was minted
+    // against, proven: the unlock's seed is the seed the enrollment's
+    // re-key used, so the vault needs this key now — and only this
+    // evidence ever promotes one.
     const found = stagedKeys(record, body.vault_id).find(
       (k) => k.enrolledChallenge === body.challenge
     );
-    if (found) return { key: found, promote: true };
+    if (found) {
+      // Depose the held key only on a newer proof: the held key was
+      // promoted by whatever request carried the newer seed, and a
+      // request carrying this generation's older seed was minted
+      // before that.
+      const promote = !held || requestTs > (held.provenBy ?? 0);
+      return { key: found, promote };
+    }
   }
   if (!held) return null;
   return { key: held, promote: false };

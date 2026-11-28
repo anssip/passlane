@@ -294,6 +294,10 @@ if (process.argv.includes("--write-fixture")) {
   if (held.id === staged.id) throw new Error("key records carry distinct generation ids");
   const save = { vault_id: VAULT, operation: { kind: "save" } };
   const unlock = { vault_id: VAULT, operation: { kind: "unlock" } };
+  const NOW = 1_000_000;
+  // keyDecision takes the request's mint timestamp (the envelope
+  // header's ts) separately from the decrypted body.
+  const decide = (record, body, ts = NOW) => pk.keyDecision(record, body, ts);
 
   pureTest("staging appends: outstanding generations never displace one another", () => {
     // Two tabs can each have an enrollment mid-ceremony; displacing one
@@ -322,7 +326,7 @@ if (process.argv.includes("--write-fixture")) {
     // held key answers it — and proves nothing about an outstanding
     // generation, which stays exactly where it is.
     const record = pk.stageKey({ rkid: "k1", keys: { [VAULT]: held } }, VAULT, staged);
-    const which = pk.keyDecision(record, save);
+    const which = decide(record, save);
     assertEq(which.key, held, "the held key answers the save");
     assertEq(which.promote, false, "a save promotes nothing");
     assertEq(pk.stagedKeys(record, VAULT).length, 1, "the challenger stays outstanding");
@@ -333,7 +337,7 @@ if (process.argv.includes("--write-fixture")) {
     // promotes; an outstanding key alone answers no save (the pre-#89
     // second approval is gone, and the app was never released with it).
     const record = pk.stageKey({ rkid: "k1" }, VAULT, staged);
-    assertEq(pk.keyDecision(record, save), null, "a save is not an outstanding key's to answer");
+    assertEq(decide(record, save), null, "a save is not an outstanding key's to answer");
   });
 
   pureTest("the first enrollment's answer promotes its key, and the next unlock is answerable (passlane#89)", () => {
@@ -343,16 +347,16 @@ if (process.argv.includes("--write-fixture")) {
     // first unlock then finds a held key.
     const record = pk.stageKey({ rkid: "k1" }, VAULT, staged);
     assertEq(
-      pk.keyDecision(record, unlock),
+      decide(record, unlock),
       null,
       "before the answer is sealed, an unlock has nothing to answer with"
     );
-    const promoted = pk.promoteFirstStagedKey(record, VAULT, staged.id);
-    assertEq(pk.heldKeyOf(promoted, VAULT), staged, "the enrollment answer made it the held key");
+    const promoted = pk.promoteFirstStagedKey(record, VAULT, staged.id, 100);
+    assertEq(pk.heldKeyOf(promoted, VAULT).id, staged.id, "the enrollment answer made it the held key");
     assertEq(pk.stagedKeys(promoted, VAULT).length, 0, "nothing stays outstanding");
-    const which = pk.keyDecision(promoted, unlock);
+    const which = decide(promoted, unlock);
     assertNotEq(which, null, "the first unlock is answerable");
-    assertEq(which.key, staged, "by the promoted key");
+    assertEq(which.key.id, staged.id, "by the promoted key");
     assertEq(which.promote, false, "a plain unlock after promotion moves nothing");
   });
 
@@ -368,47 +372,55 @@ if (process.argv.includes("--write-fixture")) {
     const c2 = "22".repeat(32);
     first.enrolledChallenge = c1;
     second.enrolledChallenge = c2;
-    // The first enrollment answered a vault that held no key: promoted.
+    // The first enrollment (minted at 100) answered a vault that held
+    // no key: promoted, proven by that request.
     const afterFirst = pk.promoteFirstStagedKey(
       pk.stageKey({ rkid: "k1" }, VAULT, first),
       VAULT,
-      first.id
+      first.id,
+      100
     );
-    // The second enrollment answered while a key was held: outstanding.
+    // The second enrollment (minted at 150) answered while a key was
+    // held: outstanding.
     const afterSecond = pk.promoteFirstStagedKey(
       pk.stageKey(afterFirst, VAULT, second),
       VAULT,
-      second.id
+      second.id,
+      150
     );
-    assertEq(pk.heldKeyOf(afterSecond, VAULT), first, "the working key is still held");
+    assertEq(pk.heldKeyOf(afterSecond, VAULT).id, first.id, "the working key is still held");
     assertEq(pk.stagedKeys(afterSecond, VAULT).length, 1, "the challenger waits, outstanding");
 
     // The first write won: the unlock carries the first enrollment's
     // seed — not the challenger's — so the working key answers and the
     // challenger stays where it is, inert: its seed is on no file.
-    const atFirst = pk.keyDecision(
+    const atFirst = decide(
       afterSecond,
-      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: c1 }
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: c1 },
+      200
     );
-    assertEq(atFirst.key, first, "the held key answers its own vault");
+    assertEq(atFirst.key.id, first.id, "the held key answers its own vault");
     assertEq(pk.stagedKeys(afterSecond, VAULT).length, 1, "the loser is left in place");
 
-    // The second write won: the unlock carries the second enrollment's
-    // seed, so the challenger answers and is promoted by it.
-    const atSecond = pk.keyDecision(
+    // The second write won: the unlock (minted at 250, after the held
+    // key's proof at 100) carries the second enrollment's seed, so the
+    // challenger answers and is promoted by it.
+    const atSecond = decide(
       afterSecond,
-      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: c2 }
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: c2 },
+      250
     );
     assertEq(atSecond.key, second, "the outstanding key answers its own write's vault");
-    assertEq(atSecond.promote, true, "and the unlock promotes it");
+    assertEq(atSecond.promote, true, "and the newer unlock promotes it");
 
     // A rotated seed — any unlock after a save — matches neither: the
     // held key answers, as it always did, and nothing moves.
-    const rotated = pk.keyDecision(
+    const rotated = decide(
       afterSecond,
-      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: "ff".repeat(32) }
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: "ff".repeat(32) },
+      300
     );
-    assertEq(rotated.key, first, "a save's fresh seed is not any enrollment's");
+    assertEq(rotated.key.id, first.id, "a save's fresh seed is not any enrollment's");
     assertEq(pk.stagedKeys(afterSecond, VAULT).length, 1, "nothing was removed by it");
   });
 
@@ -424,17 +436,19 @@ if (process.argv.includes("--write-fixture")) {
     assertEq(pk.stagedKeys(both, VAULT).length, 2, "both generations are outstanding");
     // Tab A seals first: its answer promotes A — it is still there to
     // promote — and B survives outstanding, waiting for its own proof.
-    const afterA = pk.promoteFirstStagedKey(both, VAULT, a.id);
-    assertEq(pk.heldKeyOf(afterA, VAULT), a, "the sealing tab's key is held");
+    const afterA = pk.promoteFirstStagedKey(both, VAULT, a.id, 100);
+    assertEq(pk.heldKeyOf(afterA, VAULT).id, a.id, "the sealing tab's key is held");
     assertEq(pk.stagedKeys(afterA, VAULT).length, 1, "the other tab's generation survives");
     assertEq(pk.stagedKeys(afterA, VAULT)[0], b, "exactly the other tab's");
-    // Tab B's write can still win: the unlock carrying B's seed promotes
-    // it over A.
-    const atB = pk.keyDecision(
+    // Tab B's write can still win: a later unlock carrying B's seed
+    // promotes it over A.
+    const atB = decide(
       afterA,
-      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: b.enrolledChallenge }
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: b.enrolledChallenge },
+      200
     );
     assertEq(atB.key, b, "the surviving generation answers its own write");
+    assertEq(atB.promote, true, "and is promoted by the newer request");
   });
 
   pureTest("a stale unlock approved after a removal and re-enrollment keeps the replacement (delayed unlock)", () => {
@@ -451,21 +465,24 @@ if (process.argv.includes("--write-fixture")) {
     const afterRemoval = pk.promoteFirstStagedKey(
       pk.stageKey({ rkid: "k1", keys: { [VAULT]: old } }, VAULT, fresh),
       VAULT,
-      fresh.id
+      fresh.id,
+      100
     );
     // The stale unlock is approved: the old key answers it — wrongly,
     // but that is the CLI's refusal to make — and nothing is removed.
-    const stale = pk.keyDecision(
+    const stale = decide(
       afterRemoval,
-      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: staleChallenge }
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: staleChallenge },
+      150
     );
     assertEq(stale.key, old, "the held key answers the stale unlock");
     assertEq(pk.stagedKeys(afterRemoval, VAULT).length, 1, "the replacement is untouched");
     // The next unlock — the replacement's own write on the file — finds
     // and promotes it.
-    const freshOpen = pk.keyDecision(
+    const freshOpen = decide(
       afterRemoval,
-      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: fresh.enrolledChallenge }
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: fresh.enrolledChallenge },
+      200
     );
     assertEq(freshOpen.key, fresh, "the replacement answers the vault that needs it");
     assertEq(freshOpen.promote, true, "and becomes the held key");
@@ -478,8 +495,8 @@ if (process.argv.includes("--write-fixture")) {
     // nor itself by mistake.
     const newer = pk.newKeyRecord(VAULT, "work", "newer-key");
     const both = pk.stageKey(record, VAULT, newer);
-    const promoted = pk.promoteStagedKey(both, VAULT, staged.id);
-    assertEq(pk.heldKeyOf(promoted, VAULT), staged, "the decision's own generation is promoted");
+    const promoted = pk.promoteStagedKey(both, VAULT, staged.id, 200);
+    assertEq(pk.heldKeyOf(promoted, VAULT).id, staged.id, "the decision's own generation is promoted");
     // The promoted generation left the list; the other tab's stayed; the
     // displaced working key was deposed into the list, not deleted.
     assertEq(
@@ -497,17 +514,20 @@ if (process.argv.includes("--write-fixture")) {
     );
     // A decision about a generation that is no longer there promotes
     // nothing (an older tab's decision arriving late).
-    const late = pk.promoteStagedKey(both, VAULT, "an-id-no-longer-outstanding");
+    const late = pk.promoteStagedKey(both, VAULT, "an-id-no-longer-outstanding", 200);
     assertEq(late, both, "an unknown generation changes nothing");
   });
 
-  pureTest("a stale promoting unlock deposes the working key without deleting it (delayed interleaving)", () => {
+  pureTest("a delayed promoting unlock minted before the working key's proof deposes nothing (the rotated-seed poison)", () => {
     // B enrolled and its write landed, but a removal by B's recovery
     // sheet and a fresh enrollment of C happened before B's unlock was
-    // approved — and C's own open promoted it. The delayed unlock for B
-    // (still inside its decision window) then matches B and promotes it:
-    // C must survive the deposition, because the vault's next real open
-    // carries C's seed and needs C back.
+    // approved — and C's own open (minted at 250) promoted it. The
+    // delayed unlock for B was minted at 100, before C's proof: it is
+    // answered with B — scoped to the seed it names, and refused by a
+    // CLI whose file has moved on — but it must not depose C. Before
+    // this guard it did, and a later save rotated the seed past C's
+    // enrollment challenge, so C could never be re-promoted and every
+    // future unlock was answered by the obsolete held key.
     const b = pk.newKeyRecord(VAULT, "work", "b-key");
     const c = pk.newKeyRecord(VAULT, "work", "c-key");
     const sb = "44".repeat(32);
@@ -515,38 +535,57 @@ if (process.argv.includes("--write-fixture")) {
     b.enrolledChallenge = sb;
     c.enrolledChallenge = sc;
     // C enrolled while B was held, and C's write landed: C's open
-    // promoted it over B.
+    // (minted at 250) promoted it over B.
     const cPromoted = pk.promoteStagedKey(
       pk.stageKey({ rkid: "k1", keys: { [VAULT]: b } }, VAULT, c),
       VAULT,
-      c.id
+      c.id,
+      250
     );
-    assertEq(pk.heldKeyOf(cPromoted, VAULT), c, "C is the working key");
-    assert(
-      pk.stagedKeys(cPromoted, VAULT).includes(b),
-      "B waits, deposed, still carrying its challenge"
-    );
-    // The delayed unlock for B is approved: it matches B, answers with
-    // it, and promotes it — deposing C, not deleting it.
-    const forB = pk.keyDecision(
+    assertEq(pk.heldKeyOf(cPromoted, VAULT).id, c.id, "C is the working key");
+    // The delayed unlock for B (minted at 100, still inside its
+    // decision window) is approved: it matches B and answers with it —
+    // but promotes nothing, because C's proof is newer.
+    const forB = decide(
       cPromoted,
-      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: sb }
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: sb },
+      100
     );
     assertEq(forB.key, b, "the delayed unlock is answered with B");
-    assertEq(forB.promote, true, "and promotes it");
-    const bPromoted = pk.promoteStagedKey(cPromoted, VAULT, b.id);
-    assertEq(pk.heldKeyOf(bPromoted, VAULT), b, "B is held again");
+    assertEq(forB.promote, false, "a request minted before the working key's proof deposes nothing");
+    assertEq(pk.heldKeyOf(cPromoted, VAULT).id, c.id, "C is still the working key");
+    // A save rotates the seed; the vault's next real open matches
+    // nothing and is answered by C, the working key.
+    const afterSave = decide(
+      cPromoted,
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: "ff".repeat(32) },
+      300
+    );
+    assertEq(afterSave.key.id, c.id, "the working key still answers the vault");
+    // A genuinely newer request carrying B's seed (a file rolled back
+    // to B's write, minted after C's proof) may promote B — and C
+    // survives the deposition, demoted, for its own seed to re-promote.
+    const rollback = decide(
+      cPromoted,
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: sb },
+      350
+    );
+    assertEq(rollback.key, b, "a file carrying B's seed is answered with B");
+    assertEq(rollback.promote, true, "a newer request may depose the held key");
+    const bPromoted = pk.promoteStagedKey(cPromoted, VAULT, b.id, 350);
+    assertEq(pk.heldKeyOf(bPromoted, VAULT).id, b.id, "B is held again");
     assert(
-      pk.stagedKeys(bPromoted, VAULT).includes(c),
+      pk.stagedKeys(bPromoted, VAULT).some((k) => k.id === c.id),
       "C survives the deposition — its only stored copy is intact"
     );
     // The vault's next real open carries C's seed: C answers and is
     // promoted back.
-    const forC = pk.keyDecision(
+    const forC = decide(
       bPromoted,
-      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: sc }
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: sc },
+      400
     );
-    assertEq(forC.key, c, "the working key answers the vault that needs it");
+    assertEq(forC.key.id, c.id, "the working key answers the vault that needs it");
     assertEq(forC.promote, true, "and is promoted back");
   });
 
@@ -555,7 +594,7 @@ if (process.argv.includes("--write-fixture")) {
     // generations: its own write may have landed moments later, so they
     // stay for the unlock that carries their seeds.
     const record = pk.stageKey({ rkid: "k1", keys: { [VAULT]: held } }, VAULT, staged);
-    const which = pk.keyDecision(record, unlock);
+    const which = decide(record, unlock);
     assertEq(which.key, held, "the held key answers the unlock");
     assertEq(which.promote, false, "an unlock without a challenge match promotes nothing");
     assertEq(pk.stagedKeys(record, VAULT).length, 1, "the outstanding generation is untouched");
@@ -563,7 +602,7 @@ if (process.argv.includes("--write-fixture")) {
 
   pureTest("a save without an outstanding key is the held key's, unpromoted", () => {
     const record = { rkid: "k1", keys: { [VAULT]: held } };
-    const which = pk.keyDecision(record, save);
+    const which = decide(record, save);
     assertEq(which.key, held, "the held key answers");
     assertEq(which.promote, false, "nothing to promote");
   });
