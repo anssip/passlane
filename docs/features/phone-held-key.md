@@ -164,7 +164,10 @@ registered**: the file is written password-only, the re-key rides the
 ceremony's save approval (this machine never sees the secret), and the
 registry entry is recorded together with the factor only once the vault
 opens with the holder's answer. A ceremony that is refused or expires
-registers nothing and removes the file it had just created; a registry
+registers nothing; the file it had created — an empty, password-only
+vault — is left in place, never deleted (whether the path still holds
+that untouched creation cannot be proven race-free, and deleting
+anything but our own empty vault is the worse failure). A registry
 write that fails rolls the re-key back — the same failure semantics a
 hardware key gets at creation. The setup ends by saying what the factor
 means: every open and save of the vault asks the phone, and the
@@ -177,11 +180,18 @@ vault's own challenge needs, and only a vault that opens with the
 password and that approval is registered — so unlocks route through
 the approval flow instead of failing with a misleading wrong-password
 error. The holder-side vault id is derived from the holder and the
-vault's path, so the phone recognizes the vault when the file sits
-where it was enrolled; the same phone, a different path, is an honest
-refusal. With nothing pinned here, the error says where the pin lives
-(`approval_peers.json` on the machine that enrolled the holder) —
-pairing fresh would be a new identity that holds no key for this vault.
+vault's path (its canonical form, so equivalent spellings —
+`./vault.kdbx`, a symlinked directory — derive the same id), so the
+phone recognizes the vault when the file sits where it was enrolled;
+the same phone, a different path, is an honest refusal. With nothing
+pinned here, the error explains that the phone answers only the CLI it
+was paired with: register the vault on the machine where it was
+enrolled, bring that machine's approval state over (`approval_peers.json`
+**and** `approval_identity.json` — the latter is this CLI's private
+keys, so move it securely and never over an existing identity), or
+strip the factor there with the recovery sheet and enroll a key here
+afresh. Pairing fresh would be a new identity that holds no key for
+this vault.
 
 ## Limits, honestly
 

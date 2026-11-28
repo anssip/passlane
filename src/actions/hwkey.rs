@@ -404,10 +404,13 @@ pub(crate) fn choose_registered_holder(
     match peers.as_slice() {
         [] => Err(Error::new(
             "No approver is pinned on this machine, so the phone that holds this vault's key \
-             cannot be asked to verify it. The pin lives where the vault was enrolled: copy that \
-             machine's approval_peers.json into this machine's ~/.passlane, or re-run this \
-             command there. Pairing here would not help — a fresh pairing is a new device \
-             identity that holds no key for this vault.",
+             cannot be asked to verify it. The phone answers only the CLI it was paired with: \
+             register the vault on the machine where it was enrolled, or bring that machine's \
+             approval state over — approval_peers.json AND approval_identity.json, the latter \
+             holding this CLI's private keys, so move it securely and never over an existing \
+             identity — or strip the factor there with the recovery sheet ('passlane hwkey \
+             remove --secret') and enroll a key here afresh. Pairing here would not help: a \
+             fresh pairing is a new device identity that holds no key for this vault.",
         )),
         [one] => {
             println!(
@@ -1036,7 +1039,9 @@ mod tests {
     #[test]
     fn a_registered_vault_with_no_pinned_holder_explains_where_the_pin_is() {
         // No pairing is offered: a fresh pairing would be a new device
-        // identity that holds no key for this vault.
+        // identity that holds no key for this vault. And the phone only
+        // answers the CLI it was paired with, so the guidance names both
+        // state files a migration needs, private keys included.
         let err = choose_registered_holder(vec![]).unwrap_err();
         assert!(
             err.message
@@ -1045,8 +1050,15 @@ mod tests {
             err.message
         );
         assert!(
-            err.message.contains("approval_peers.json"),
-            "the file to copy is named: {}",
+            err.message.contains("only the CLI it was paired with"),
+            "why a fresh machine cannot just ask: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("approval_peers.json")
+                && err.message.contains("approval_identity.json")
+                && err.message.contains("private keys"),
+            "the migration names both files and their sensitivity: {}",
             err.message
         );
         assert!(

@@ -530,10 +530,12 @@ fn link_transport(
 /// Failure semantics follow the hardware-key-at-creation precedent
 /// (`ask_store_hwkey` → `resolve_new_key` → `new_with_challenge_factor`):
 /// a registry write that fails rolls the re-key back, and a ceremony
-/// that is refused or expires registers nothing — the untouched file
-/// this run just created is removed again (nothing of value is in it
-/// yet), while a file the ceremony — or anyone else — touched stands,
-/// with the error's own words describing its state.
+/// that is refused or expires registers nothing. The file this run
+/// created is left in place rather than deleted: whether the path still
+/// holds that untouched, empty creation cannot be proven race-free (a
+/// sync client may have written something real there in the meantime),
+/// and deleting anything but our own empty file is the worse failure.
+/// The error says what stands where, and re-running replaces nothing.
 pub(crate) fn create_vault_with_phone_key(
     config: &VaultConfig,
     password: &str,
@@ -545,52 +547,16 @@ pub(crate) fn create_vault_with_phone_key(
     // challenge is the file's KDF seed, so it needs the file, and the
     // re-key that follows is what protects it.
     let mut vault = KeepassVault::new(&config.path, password, config.keyfile.as_deref(), None)?;
-    let created_with = crate::phone_key::kdf_seed::read_kdf_seed(&config.path)?;
     match crate::actions::hwkey::enroll_and_record(
         config, password, &mut vault, holder_kid, source, record,
     ) {
         Ok(enrolled) => Ok(enrolled),
-        Err(e) => {
-            let removed = remove_untouched_vault(&config.path, created_with);
-            Err(Error::new(&format!(
-                "{} Nothing was registered, so the vault is not set up. {}",
-                e.message,
-                if removed {
-                    "The file this run had just created was removed; re-run the command to try \
-                     again."
-                        .to_string()
-                } else {
-                    format!(
-                        "The vault file at {} stands as the message above describes; re-run the \
-                         command to replace it, or register it with 'passlane vault add' once \
-                         its factor is settled.",
-                        config.path
-                    )
-                }
-            )))
-        }
-    }
-}
-
-/// Remove the vault file this run just created when the enrollment did
-/// not complete: the setup failed, so the vault never lands. Only an
-/// untouched file is removed — one whose KDF seed is still the seed it
-/// was created with (every save rotates the seed; a replacement file
-/// has another) — so nothing the ceremony, its rollback, or anyone
-/// else wrote is ever deleted. Returns whether the file is gone.
-fn remove_untouched_vault(path: &str, created_with: [u8; crate::phone_key::CHALLENGE_LEN]) -> bool {
-    match crate::phone_key::kdf_seed::read_kdf_seed(path) {
-        Ok(seed) if seed == created_with => match std::fs::remove_file(path) {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!(
-                    "Warning: could not remove the just-created vault file {}: {}",
-                    path, e
-                );
-                false
-            }
-        },
-        _ => false,
+        Err(e) => Err(Error::new(&format!(
+            "{} Nothing was registered, so the vault is not set up. The file at {} was left in \
+             place (an empty, password-only vault unless the message above says the enrollment \
+             re-keyed it): remove it, then re-run the command to try again.",
+            e.message, config.path,
+        ))),
     }
 }
 
@@ -614,7 +580,14 @@ pub(crate) fn register_phone_protected_vault(
 ) -> Result<PhoneKeyConfig, Error> {
     let phone_key = PhoneKeyConfig {
         holder_kid: holder_kid.to_string(),
-        vault_uid: Some(PhoneKeyConfig::assigned_vault_uid(holder_kid, path)),
+        // Canonical, so equivalent spellings of the same location —
+        // `./vault.kdbx`, a symlinked directory — derive the same id the
+        // enrollment did: the id hashes the path bytes, and the holder
+        // keyed its secret under the enrollment's form.
+        vault_uid: Some(PhoneKeyConfig::assigned_vault_uid(
+            holder_kid,
+            &canonical(path),
+        )),
         // The re-key happened elsewhere, on the machine that enrolled
         // the holder; what this machine knows is when the factor was
         // registered here, and that is the date 'vault info' shows.
@@ -645,6 +618,17 @@ pub(crate) fn register_phone_protected_vault(
             e.message
         ))),
     }
+}
+
+/// The path in its canonical form, for deriving a vault's holder-side
+/// id: the id hashes the path bytes, so spellings that resolve to the
+/// same file must all derive one id. The file exists by the time this
+/// runs (registration is about to open it), so canonicalization
+/// succeeds; the given path is the fallback if it somehow does not.
+fn canonical(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| path.to_string())
 }
 
 /// The announcement a phone-protected vault's setup ends with — the
@@ -768,9 +752,10 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_ceremony_registers_nothing_and_leaves_no_file() {
+    fn a_refused_ceremony_registers_nothing_and_leaves_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.kdbx");
+        let path_str = path.to_str().unwrap();
         let config = plain_config(&path);
         let phone = Arc::new(MockPhone::new(&SECRET));
         phone.refuse(crate::phone_key::ResponseError::Denied("not now".into()));
@@ -791,14 +776,14 @@ mod tests {
             "{}",
             err.message
         );
+        // The file is left, never deleted: whether the path still holds
+        // this run's untouched creation cannot be proven race-free, and
+        // deleting anything but our own empty vault is the worse failure.
+        assert!(err.message.contains("was left in place"), "{}", err.message);
+        assert!(path.exists());
         assert!(
-            err.message.contains("was removed; re-run"),
-            "{}",
-            err.message
-        );
-        assert!(
-            !path.exists(),
-            "the vault never lands when the ceremony is refused"
+            KeepassVault::open("master-pw", path_str, None, None).is_ok(),
+            "the refusal never re-keyed it: password-only, as created"
         );
     }
 
@@ -825,12 +810,7 @@ mod tests {
         // file stands.
         assert!(path.exists(), "the rolled-back vault file is not deleted");
         assert!(KeepassVault::open("master-pw", path_str, None, None).is_ok());
-        assert!(
-            err.message
-                .contains("stands as the message above describes"),
-            "{}",
-            err.message
-        );
+        assert!(err.message.contains("was left in place"), "{}", err.message);
     }
 
     /// A vault at `path`, re-keyed by a phone that keys its secret under
@@ -850,9 +830,11 @@ mod tests {
         let phone = Arc::new(MockPhone::new(&SECRET));
         // Enrolled elsewhere: the holder keys its secret under the id
         // derived from the holder and the vault's path — which this
-        // machine derives identically for the same file location.
-        let uid = PhoneKeyConfig::assigned_vault_uid(KID, path_str);
-        phone_enrolled_vault(path_str, &uid, &phone);
+        // machine derives identically for the same file location (the
+        // file must exist for its canonical path; the mock phone keys
+        // its secret under whatever id it was handed at enrollment).
+        phone_enrolled_vault(path_str, "enrolled-elsewhere", &phone);
+        let uid = PhoneKeyConfig::assigned_vault_uid(KID, &canonical(path_str));
         assert!(KeepassVault::open("master-pw", path_str, None, None).is_err());
 
         let mark = phone.mark();
@@ -937,7 +919,7 @@ mod tests {
         let path = dir.path().join("vault.kdbx");
         let path_str = path.to_str().unwrap();
         let phone = Arc::new(MockPhone::new(&SECRET));
-        let uid = PhoneKeyConfig::assigned_vault_uid(KID, path_str);
+        let uid = PhoneKeyConfig::assigned_vault_uid(KID, &canonical(path_str));
         phone_enrolled_vault(path_str, &uid, &phone);
 
         // The right id, but a phone whose key is not the vault's.
@@ -955,22 +937,31 @@ mod tests {
     }
 
     #[test]
-    fn only_the_untouched_just_created_file_is_removed() {
+    fn registering_through_an_equivalent_path_spelling_finds_the_key() {
+        // The holder-side id hashes the path bytes, so `./`-segments (and
+        // symlinks) spelling the same location must derive the same id
+        // the enrollment did — otherwise the phone would not recognize a
+        // vault that never moved.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.kdbx");
         let path_str = path.to_str().unwrap();
-        KeepassVault::new(path_str, "master-pw", None, None).unwrap();
-        let seed = crate::phone_key::kdf_seed::read_kdf_seed(path_str).unwrap();
+        let phone = Arc::new(MockPhone::new(&SECRET));
+        phone_enrolled_vault(path_str, "enrolled-elsewhere", &phone);
+        let uid = PhoneKeyConfig::assigned_vault_uid(KID, &canonical(path_str));
 
-        // Untouched: the file this run created, gone.
-        assert!(remove_untouched_vault(path_str, seed));
-        assert!(!path.exists());
-
-        // Written over by anything else — here another vault entirely:
-        // the seed differs, so nothing is deleted.
-        KeepassVault::new(path_str, "other-pw", None, None).unwrap();
-        assert!(!remove_untouched_vault(path_str, seed));
-        assert!(path.exists());
+        let dotted = format!("{}/./vault.kdbx", dir.path().to_str().unwrap());
+        let holder = Arc::new(KeyedByVault {
+            vault_id: uid.clone(),
+            inner: phone.clone(),
+        });
+        let registered =
+            register_phone_protected_vault("work", &dotted, None, "master-pw", KID, holder)
+                .unwrap();
+        assert_eq!(
+            registered.vault_uid.as_deref(),
+            Some(uid.as_str()),
+            "the spelling did not change the derived id"
+        );
     }
 
     #[test]
