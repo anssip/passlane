@@ -30,6 +30,7 @@ import {
   isPhoneKeyOperation,
   keyDecision,
   newKeyRecord,
+  promoteFirstStagedKey,
   promoteStagedKey,
   sheetInstructions,
   sheetText,
@@ -541,6 +542,11 @@ async function main() {
     }
     const keyRecord = newKeyRecord(body.vault_id, body.vault_name, hmacKey);
     keyRecord.sheetConfirmedAt = Date.now();
+    // The challenge this answer was computed for — the seed the
+    // enrollment's re-key write uses (passlane#89). It is what proves a
+    // later unlock belongs to that write: a vault whose file carries
+    // this seed is the file the enrollment left.
+    keyRecord.enrolledChallenge = challengeBytes(body) ? body.challenge : null;
     // Stage it — inside one transaction, against the record as it is on
     // disk now: another tab's enrollment may have completed meanwhile,
     // and its key must survive this one's.
@@ -581,14 +587,20 @@ async function main() {
           return;
         }
         answerHex = enrolled.answerHex;
-        // The enrollment's own answer re-keyed the vault (passlane#89:
-        // the request's challenge is the seed that write uses, and no
-        // save approval follows), so this decision completes the
-        // enrollment: the staged key becomes the held one once the
-        // response is sealed — the same transition a save used to make.
+        // This answer re-keyed the vault (passlane#89: the request's
+        // challenge is the seed that write uses, and no save approval
+        // follows), so it is the enrollment's last step — but it
+        // promotes the staged key only while the vault holds no key. A
+        // held key means another enrollment is in play: this answer's
+        // write can still lose to it (the CLI refuses to save over a
+        // changed file), and then the held key must keep answering. The
+        // proof either way is the first unlock: one whose challenge is
+        // this enrollment's own promotes the staged key; any other
+        // drops it.
         pendingTransition = {
           key: enrolled.keyRecord,
           promote: true,
+          onlyWhenVacant: true,
           dropStaged: false,
           stagedId: enrolled.keyRecord.id,
         };
@@ -631,7 +643,9 @@ async function main() {
         await mutateApprover(record.rkid, (current) => {
           let next = current;
           if (pendingTransition.promote) {
-            next = promoteStagedKey(next, body.vault_id, pendingTransition.key.id);
+            next = pendingTransition.onlyWhenVacant
+              ? promoteFirstStagedKey(next, body.vault_id, pendingTransition.key.id)
+              : promoteStagedKey(next, body.vault_id, pendingTransition.key.id);
           }
           if (pendingTransition.dropStaged) {
             // The staged generation's id, not the held key's that

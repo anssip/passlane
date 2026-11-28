@@ -318,9 +318,9 @@ if (process.argv.includes("--write-fixture")) {
     assert(!pk.stagedKey(next, VAULT), "nothing stays staged");
   });
 
-  pureTest("the enrollment's own answer promotes its key, and the next unlock is answerable (passlane#89)", () => {
-    // One approval: the enroll_key answer IS the re-key (its challenge
-    // is the seed the write uses), so the decision that answered it
+  pureTest("the first enrollment's answer promotes its key, and the next unlock is answerable (passlane#89)", () => {
+    // One approval, no key held before it: the enroll_key answer re-keyed
+    // the vault (its challenge is the seed the write uses), so it
     // promotes the staged key — no save follows to do it — and the
     // vault's first unlock then finds a held key.
     const record = pk.stageKey({ rkid: "k1" }, VAULT, staged);
@@ -329,13 +329,68 @@ if (process.argv.includes("--write-fixture")) {
       null,
       "before the answer is sealed, an unlock has nothing to answer with"
     );
-    const promoted = pk.promoteStagedKey(record, VAULT, staged.id);
+    const promoted = pk.promoteFirstStagedKey(record, VAULT, staged.id);
     assertEq(pk.heldKeyOf(promoted, VAULT), staged, "the enrollment answer made it the held key");
     assert(!pk.stagedKey(promoted, VAULT), "nothing stays staged");
     const which = pk.keyDecision(promoted, unlock);
     assertNotEq(which, null, "the first unlock is answerable");
     assertEq(which.key, staged, "by the promoted key");
     assertEq(which.dropStaged, false, "no staged generation left to drop");
+  });
+
+  pureTest("a losing enrollment's answer never takes the working key (passlane#89 overlap)", () => {
+    // Two enrollments overlap; only one write can land. The second
+    // enrollment's answer must not promote over the first's key — the
+    // CLI refuses to save over a file that changed, so the vault can
+    // still need the key the page already holds. The first unlock
+    // settles it: its challenge is the winning write's seed.
+    const first = pk.newKeyRecord(VAULT, "work", "first-key");
+    const second = pk.newKeyRecord(VAULT, "work", "second-key");
+    const c1 = "11".repeat(32);
+    const c2 = "22".repeat(32);
+    first.enrolledChallenge = c1;
+    second.enrolledChallenge = c2;
+    // The first enrollment answered a vault that held no key: promoted.
+    const afterFirst = pk.promoteFirstStagedKey(
+      pk.stageKey({ rkid: "k1" }, VAULT, first),
+      VAULT,
+      first.id
+    );
+    // The second enrollment answered while a key was held: staged only.
+    const afterSecond = pk.promoteFirstStagedKey(
+      pk.stageKey(afterFirst, VAULT, second),
+      VAULT,
+      second.id
+    );
+    assertEq(pk.heldKeyOf(afterSecond, VAULT), first, "the working key is still held");
+    assertEq(pk.stagedKey(afterSecond, VAULT), second, "the challenger waits, staged");
+
+    // The first write won: the unlock carries the first enrollment's
+    // seed, so the working key answers and the challenger is dropped.
+    const atFirst = pk.keyDecision(
+      afterSecond,
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: c1 }
+    );
+    assertEq(atFirst.key, first, "the held key answers its own vault");
+    assertEq(atFirst.dropStaged, true, "the losing enrollment's key is dropped");
+
+    // The second write won: the unlock carries the second enrollment's
+    // seed, so the staged key answers and is promoted by it.
+    const atSecond = pk.keyDecision(
+      afterSecond,
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: c2 }
+    );
+    assertEq(atSecond.key, second, "the staged key answers its own write's vault");
+    assertEq(atSecond.promote, true, "and the unlock promotes it");
+
+    // A rotated seed — any unlock after a save — matches neither: the
+    // held key answers, as it always did.
+    const rotated = pk.keyDecision(
+      afterSecond,
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: "ff".repeat(32) }
+    );
+    assertEq(rotated.key, first, "a save's fresh seed is not any enrollment's");
+    assertEq(rotated.dropStaged, true, "the challenger is still dropped");
   });
 
   pureTest("promote and drop bind to the generation they were decided about", () => {

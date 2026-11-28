@@ -179,17 +179,27 @@ export function newKeyRecord(vaultId, vaultName, hmacKey, now = Date.now()) {
 // An enrollment creates a key and must be able to answer with it from the
 // moment its sheet is confirmed — but the vault keeps opening with the old
 // key until the enrollment completes. So a fresh key is *staged* beside
-// the held one, and the two rules that move it are:
+// the held one, and the rules that move it are:
 //
-//  - the enrollment's own answer promotes it (passlane#89: that answer
-//    re-keys the vault — the request's challenge is the seed the write
-//    uses — so it is the enrollment's last step: after it, the vault
-//    needs the new key);
-//  - an unlock answered with the held key drops it (the vault demonstrably
-//    still opens with the old one, so the enrollment never completed).
+//  - the first enrollment's answer promotes its key (passlane#89: that
+//    answer re-keys the vault — the request's challenge is the seed the
+//    write uses — and no key was held before it, so the write is the
+//    only one that can have landed);
+//  - an enrollment answered while a key is already held leaves its key
+//    staged: the write it authorizes can still be lost (a concurrent
+//    enrollment's write won, or the CLI refused to save over a replaced
+//    file), so the proof is the first unlock — one whose challenge is
+//    the enrollment's own promotes the staged key (that seed is only on
+//    the file the enrollment's write left); any other unlock answers
+//    with the held key and drops the staged one (the vault demonstrably
+//    still opens with the old one);
+//  - a save answered with a staged key promotes it (the pre-passlane#89
+//    CLI's second approval, kept for CLIs from before the change).
 //
 // An aborted ceremony — a declined replacement, a failed read-back, a
-// cancelled passkey — therefore never destroys a working factor.
+// cancelled passkey — therefore never destroys a working factor, and
+// neither does a losing enrollment: the held key answers until an
+// unlock's challenge proves the replacement's write landed.
 
 /** The key staged for one vault by an unfinished enrollment, if any. */
 export function stagedKey(record, vaultId) {
@@ -220,6 +230,18 @@ export function promoteStagedKey(record, vaultId, expectedId) {
   return { ...record, keys: { ...(record.keys ?? {}), [vaultId]: staged }, staged: rest };
 }
 
+/** The first enrollment's answer promotes its staged key — but only
+ *  while the vault holds no key: a held key means another enrollment
+ *  completed first (or an older one is still working), and this
+ *  answer's write may still lose to it. The staged key then waits for
+ *  the unlock whose challenge is its own (that seed only exists on the
+ *  file this enrollment's write left) and is dropped by any other.
+ *  Bound to `expectedId` like [`promoteStagedKey`]. Pure. */
+export function promoteFirstStagedKey(record, vaultId, expectedId) {
+  if (heldKeyOf(record, vaultId)) return record;
+  return promoteStagedKey(record, vaultId, expectedId);
+}
+
 /** Forget the staged key: the vault just opened with the held one, so
  *  the enrollment that staged it never completed. Bound to `expectedId`
  *  the same way [`promoteStagedKey`] is, so a newer generation another
@@ -239,11 +261,12 @@ export function dropStagedKey(record, vaultId, expectedId) {
  * pin them. Enrollment requests are not answered from here at all: their
  * ceremony builds a key and stages it.
  *
- * Returns `{ key, promote, dropStaged, stagedId }` (the key record to
- * answer with, and the staged generation the transitions bind to), or
- * `null` when this record holds no key for the vault — an unlock with
- * only a staged key has nothing to answer with, which is right: the
- * vault is not phone-held until an enrollment completes.
+ * An unlock whose challenge is the staged key's own enrollment challenge
+ * promotes it: under the one-approval enrollment (passlane#89) that
+ * challenge is the KDF seed the re-key write used, so a file carrying it
+ * is the file that write left — the enrollment's proof. Returns
+ * `{ key, promote, dropStaged, stagedId }`, or `null` when this record
+ * holds nothing that could answer.
  */
 export function keyDecision(record, body) {
   const held = heldKeyOf(record, body.vault_id);
@@ -259,6 +282,15 @@ export function keyDecision(record, body) {
     return key
       ? { key, promote: !!staged, dropStaged: false, stagedId: staged?.id ?? null }
       : null;
+  }
+  if (
+    body.operation?.kind === "unlock" &&
+    body.challenge &&
+    staged?.enrolledChallenge === body.challenge
+  ) {
+    // The staged key's own write, proven: the unlock's seed is the seed
+    // the enrollment's re-key used, so the vault needs this key now.
+    return { key: staged, promote: true, dropStaged: false, stagedId: staged.id };
   }
   if (!held) return null;
   // The key that answers is the held one; the staged generation to
