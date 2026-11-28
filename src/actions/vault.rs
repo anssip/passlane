@@ -505,7 +505,11 @@ pub fn setup_vault(name_arg: Option<String>) -> Result<String, Error> {
 }
 
 /// The link transport for a vault's holder — the one piece both setup
-/// paths that talk to a phone need.
+/// paths that talk to a phone need. Cached answers are not served: a
+/// setup's verification must be a fresh approval from the holder it is
+/// about to record (a cached answer came from whichever holder answered
+/// an earlier command), while answers the setup's own approvals produce
+/// are still deposited, for the commands that follow.
 fn link_transport(
     holder: passlane_approval::keys::PeerPin,
 ) -> Arc<dyn crate::phone_key::ResponseSource> {
@@ -513,7 +517,9 @@ fn link_transport(
         &crate::approvals::state_dir(),
         holder,
         crate::agent::requester(),
-        Arc::new(crate::session_agent::AgentAnswerStore),
+        Arc::new(crate::phone_key::transport::FreshAnswerStore::new(
+            Arc::new(crate::session_agent::AgentAnswerStore),
+        )),
     ))
 }
 

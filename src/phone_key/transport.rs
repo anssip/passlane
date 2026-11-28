@@ -52,6 +52,38 @@ pub(crate) trait AnswerStore: Send + Sync {
     fn deposit(&self, vault: &str, challenge_hex: &str, answer_hex: &str) -> Result<u64, String>;
 }
 
+/// The session agent's held answers, minus the read. For verification
+/// flows whose proof must come from the holder they are about to
+/// record — registering an existing phone-protected vault (passlane#85):
+/// a cached answer was produced by whichever holder answered an earlier
+/// command, so serving one would open the vault without proving the
+/// selected holder can answer, and the registration would record a
+/// factor later unlocks cannot ask. Deposits still work: an answer this
+/// flow's own approval produced may serve the next command.
+pub(crate) struct FreshAnswerStore {
+    inner: Arc<dyn AnswerStore>,
+}
+
+impl FreshAnswerStore {
+    pub(crate) fn new(inner: Arc<dyn AnswerStore>) -> Self {
+        Self { inner }
+    }
+}
+
+impl AnswerStore for FreshAnswerStore {
+    fn take(&self, _vault: &str, _challenge_hex: &str) -> Option<Zeroizing<Vec<u8>>> {
+        None
+    }
+
+    fn is_running(&self) -> bool {
+        self.inner.is_running()
+    }
+
+    fn deposit(&self, vault: &str, challenge_hex: &str, answer_hex: &str) -> Result<u64, String> {
+        self.inner.deposit(vault, challenge_hex, answer_hex)
+    }
+}
+
 /// What the human at the terminal is shown for one request.
 pub(crate) struct Shown<'a> {
     /// What is being asked, and for which vault.
@@ -1014,6 +1046,28 @@ pub(crate) mod tests {
                 Box::new(|_| None),
             ))
         })
+    }
+
+    #[test]
+    fn a_fresh_answer_store_never_serves_a_cached_answer() {
+        // Registering an existing phone-protected vault must prove the
+        // SELECTED holder can answer: a cached answer came from whichever
+        // holder answered an earlier command, so it is never served —
+        // while an answer this flow's own approval produced may still be
+        // deposited for the next command.
+        let inner = Arc::new(MemoryStore::default());
+        inner.deposit("work", "cafe01", [1u8; 20]);
+        let fresh = FreshAnswerStore::new(inner.clone());
+        assert!(
+            AnswerStore::take(&fresh, "work", "cafe01").is_none(),
+            "the cached answer is not served"
+        );
+        assert!(fresh.is_running());
+        AnswerStore::deposit(&fresh, "work", "beef02", &"11".repeat(20)).unwrap();
+        assert!(
+            inner.holds("work", "beef02"),
+            "deposits still work, for the commands that follow"
+        );
     }
 
     #[test]
