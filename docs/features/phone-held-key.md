@@ -205,11 +205,15 @@ approve what is perceptibly one action, twice. The recorded decision:
   older seed was necessarily minted earlier, so a delayed approval of an
   old request is answered with its own generation (scoped to the seed it
   names, refused by a CLI whose file has moved on) but can never poison
-  the held slot with an obsolete key. A losing enrollment, a displaced
-  one, a stale unlock after a removal and re-enrollment, and a delayed
-  promoting unlock all leave every key standing; a generation whose
-  write never landed is inert (its seed is on no file, so no request
-  matches it) — `page/js/approve.js`, `page/js/phonekey.js`.
+  the held slot with an obsolete key. And the guards run inside the
+  storage transaction, against the record as it is on disk when the
+  response is sealed — the passkey prompt is human-paced, and another
+  tab may promote a newer key during it, which the page's snapshot
+  never saw. A losing enrollment, a displaced one, a stale unlock
+  after a removal and re-enrollment, and a delayed promoting unlock
+  all leave every key standing; a generation whose write never landed
+  is inert (its seed is on no file, so no request matches it) —
+  `page/js/approve.js`, `page/js/phonekey.js`.
 - **The security note, accepted**: the single answer's lifetime is
   "valid until the next save" — identical to a normal open approval's
   answer, which the session agent holds and `unlock --session` extends

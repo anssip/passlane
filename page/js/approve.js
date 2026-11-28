@@ -30,7 +30,7 @@ import {
   keyDecision,
   newKeyRecord,
   promoteFirstStagedKey,
-  promoteStagedKey,
+  promoteNewerStagedKey,
   sheetInstructions,
   sheetText,
   stageKey,
@@ -639,6 +639,13 @@ async function main() {
       if (pendingTransition) {
         await mutateApprover(record.rkid, (current) => {
           if (!pendingTransition.promote) return current;
+          // The guards run here, against the record as it is on disk
+          // now: the passkey prompt above was human-paced, and another
+          // tab may have promoted a newer key during it. The vacancy
+          // check (a first enrollment promotes only a keyless vault)
+          // and the mint-order check (a challenge-matching request
+          // deposes only what an older request promoted) both see the
+          // other tab's promotion — the page's snapshot never does.
           return pendingTransition.onlyWhenVacant
             ? promoteFirstStagedKey(
                 current,
@@ -646,7 +653,7 @@ async function main() {
                 pendingTransition.key.id,
                 envelope.header.ts
               )
-            : promoteStagedKey(
+            : promoteNewerStagedKey(
                 current,
                 body.vault_id,
                 pendingTransition.key.id,

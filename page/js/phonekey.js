@@ -298,6 +298,23 @@ export function promoteFirstStagedKey(record, vaultId, expectedId, requestTs) {
   return promoteStagedKey(record, vaultId, expectedId, requestTs);
 }
 
+/** The promotion a challenge-matching request implies, guarded against
+ *  the record **as it is when the transition is applied** — inside the
+ *  storage transaction, not against the page's snapshot: the passkey
+ *  prompt between the decision and the persistence is human-paced, and
+ *  another tab may promote a newer key in that window. The request may
+ *  depose the held key only when it is newer than whatever promoted
+ *  that key (`requestTs` vs the held key's `provenBy`); a guard that
+ *  fails leaves everything where it is — the answer still went out
+ *  (scoped to the seed it names, refused by a CLI whose file has moved
+ *  on), and the generation stays outstanding for its own proof. Bound
+ *  to `expectedId` like [`promoteStagedKey`]. Pure. */
+export function promoteNewerStagedKey(record, vaultId, expectedId, requestTs) {
+  const held = heldKeyOf(record, vaultId);
+  if (held && requestTs <= (held.provenBy ?? 0)) return record;
+  return promoteStagedKey(record, vaultId, expectedId, requestTs);
+}
+
 /**
  * Which key answers an unlock or save request, and whether the answer
  * promotes an outstanding generation — the lifecycle rules above, pure
@@ -309,13 +326,16 @@ export function promoteFirstStagedKey(record, vaultId, expectedId, requestTs) {
  * enrollment challenge is answered with that generation — under the
  * one-approval enrollment (passlane#89) that challenge is the KDF seed
  * the re-key write generated, so a file carrying it is the file that
- * write left — and it promotes the generation unless a held key was
- * proven by a newer request: a request carrying an older seed was
- * necessarily minted earlier, so a delayed approval of it must not
- * depose the working key. Anything else is the held key's to answer,
- * and it proves nothing about the outstanding generations, which stay
- * exactly where they are. Returns `{ key, promote }`, or `null` when
- * this record holds nothing that could answer.
+ * write left. The `promote` flag this returns is decided against the
+ * record as passed (the page's snapshot) and is advisory — a gate note,
+ * and the hint to attempt a promotion: the authoritative mint-order
+ * check happens when the transition is applied, inside the storage
+ * transaction (see [`promoteNewerStagedKey`]), where another tab's
+ * newer promotion during the passkey wait is visible. Anything else is
+ * the held key's to answer, and it proves nothing about the outstanding
+ * generations, which stay exactly where they are. Returns
+ * `{ key, promote }`, or `null` when this record holds nothing that
+ * could answer.
  */
 export function keyDecision(record, body, requestTs) {
   if (typeof requestTs !== "number") {
@@ -331,10 +351,9 @@ export function keyDecision(record, body, requestTs) {
       (k) => k.enrolledChallenge === body.challenge
     );
     if (found) {
-      // Depose the held key only on a newer proof: the held key was
-      // promoted by whatever request carried the newer seed, and a
-      // request carrying this generation's older seed was minted
-      // before that.
+      // The snapshot-level check (the gate note and the hint to attempt
+      // the promotion); the authoritative mint-order check happens when
+      // the transition is applied, inside the storage transaction.
       const promote = !held || requestTs > (held.provenBy ?? 0);
       return { key: found, promote };
     }

@@ -572,7 +572,7 @@ if (process.argv.includes("--write-fixture")) {
     );
     assertEq(rollback.key, b, "a file carrying B's seed is answered with B");
     assertEq(rollback.promote, true, "a newer request may depose the held key");
-    const bPromoted = pk.promoteStagedKey(cPromoted, VAULT, b.id, 350);
+    const bPromoted = pk.promoteNewerStagedKey(cPromoted, VAULT, b.id, 350);
     assertEq(pk.heldKeyOf(bPromoted, VAULT).id, b.id, "B is held again");
     assert(
       pk.stagedKeys(bPromoted, VAULT).some((k) => k.id === c.id),
@@ -587,6 +587,54 @@ if (process.argv.includes("--write-fixture")) {
     );
     assertEq(forC.key.id, c.id, "the working key answers the vault that needs it");
     assertEq(forC.promote, true, "and is promoted back");
+  });
+
+  pureTest("a promotion decided on a stale snapshot cannot depose one made during the passkey wait", () => {
+    // keyDecision ran against the page's snapshot; the passkey prompt
+    // took minutes; another tab promoted a newer key in that window.
+    // The transition applies against the record as it is on disk then,
+    // and its mint-order guard must see the newer promotion the
+    // snapshot never did.
+    const old = pk.newKeyRecord(VAULT, "work", "snapshot-held-key");
+    const pending = pk.newKeyRecord(VAULT, "work", "pending-key");
+    const newer = pk.newKeyRecord(VAULT, "work", "other-tab-key");
+    pending.enrolledChallenge = "66".repeat(32);
+    // The snapshot: old held (promoted at 100), pending outstanding.
+    const snapshot = pk.promoteStagedKey(
+      pk.stageKey(pk.stageKey({ rkid: "k1" }, VAULT, old), VAULT, pending),
+      VAULT,
+      old.id,
+      100
+    );
+    // The decision (minted at 150): the snapshot's held key is older,
+    // so the hint says promote.
+    const which = decide(
+      snapshot,
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: pending.enrolledChallenge },
+      150
+    );
+    assertEq(which.promote, true, "the snapshot-level hint says promote");
+    // During the passkey wait, another tab promotes a newer key
+    // (minted at 200, still outstanding in the snapshot's terms).
+    const current = pk.promoteNewerStagedKey(
+      pk.stageKey(snapshot, VAULT, newer),
+      VAULT,
+      newer.id,
+      200
+    );
+    assertEq(pk.heldKeyOf(current, VAULT).id, newer.id, "the other tab's newer key is held");
+    // The pending transition applies against current: the guard sees
+    // the newer promotion and refuses to depose it.
+    const next = pk.promoteNewerStagedKey(current, VAULT, pending.id, 150);
+    assertEq(pk.heldKeyOf(next, VAULT).id, newer.id, "the newer key stays held");
+    assert(
+      pk.stagedKeys(next, VAULT).some((k) => k.id === pending.id),
+      "the pending generation stays outstanding for its own proof"
+    );
+    assert(
+      pk.stagedKeys(next, VAULT).some((k) => k.id === old.id),
+      "the deposed snapshot key survives too"
+    );
   });
 
   pureTest("an unlock answered by the held key removes nothing", () => {
