@@ -560,7 +560,8 @@ pub(crate) fn create_vault_with_phone_key(
         Err(e) => Err(Error::new(&format!(
             "{} Nothing was registered, so the vault is not set up. The file at {} was left in \
              place (an empty, password-only vault unless the message above says the enrollment \
-             re-keyed it): remove it, then re-run the command to try again.",
+             re-keyed it, or that the file changed): remove it, then re-run the command to try \
+             again.",
             e.message, config.path,
         ))),
     }
@@ -1051,6 +1052,80 @@ mod tests {
             registered.vault_uid, enrolled.vault_uid,
             "the identity is the spoken path, not the symlink's target"
         );
+    }
+
+    /// A holder that answers the create-key approval while a sync client
+    /// replaces the vault file — the mid-approval replacement the
+    /// enrollment must never save over.
+    struct ReplacingDuringApproval {
+        replacement: std::path::PathBuf,
+        target: String,
+        inner: Arc<MockPhone>,
+    }
+
+    impl crate::phone_key::ResponseSource for ReplacingDuringApproval {
+        fn respond(
+            &self,
+            request: &crate::phone_key::PhoneRequest,
+        ) -> Result<crate::phone_key::Answer, crate::phone_key::ResponseError> {
+            let answer = self.inner.respond(request)?;
+            if request.operation == Operation::EnrollKey {
+                std::fs::copy(&self.replacement, &self.target).unwrap();
+            }
+            Ok(answer)
+        }
+    }
+
+    #[test]
+    fn a_file_replaced_while_the_ceremony_waits_survives_the_setup() {
+        // A sync client landing a real vault at the chosen path while the
+        // create-key approval is pending: the re-key never saves over it,
+        // its entries survive, and nothing is registered.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.kdbx");
+        let path_str = path.to_str().unwrap();
+        let config = plain_config(&path);
+        let phone = Arc::new(MockPhone::new(&SECRET));
+
+        let replacement = dir.path().join("replacement.kdbx");
+        let replacement_str = replacement.to_str().unwrap();
+        let mut other = KeepassVault::new(replacement_str, "other-pw", None, None).unwrap();
+        use passlane_core::vault::entities::Credential;
+        use passlane_core::vault::vault_trait::PasswordVault;
+        other
+            .save_one_credential(Credential::new(None, "pw", "Kept", "user", None, None))
+            .unwrap();
+        drop(other);
+
+        let replacing = Arc::new(ReplacingDuringApproval {
+            replacement,
+            target: path_str.to_string(),
+            inner: phone,
+        });
+        let err =
+            create_vault_with_phone_key(&config, "master-pw", KID.to_string(), replacing, &|_| {
+                panic!("nothing may be registered for a replaced file")
+            })
+            .unwrap_err();
+        assert!(
+            err.message
+                .contains("changed while its key creation approval was being waited for"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("Nothing was registered"),
+            "{}",
+            err.message
+        );
+        // The replacement's entries survive at the chosen path.
+        let after = KeepassVault::open("other-pw", path_str, None, None).unwrap();
+        assert_eq!(
+            after.grep(None).len(),
+            1,
+            "the replacement's entry is there"
+        );
+        assert!(after.grep(None)[0].title() == "Kept");
     }
 
     #[test]

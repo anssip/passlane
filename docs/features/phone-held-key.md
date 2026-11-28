@@ -134,6 +134,10 @@ vault is exactly as it was. One failure is exempt from the rollback: a
 vault file that a sync client replaced mid-enrollment is left exactly
 as the sync client wrote it — the rollback's save would clobber it with
 our older in-memory copy — and the enrollment simply did not happen.
+The same protection runs before the re-key: a file that a sync client
+replaced while the key-creation approval was being waited for is never
+saved over (the seed no longer matching the challenge aborts the
+enrollment), so what landed at the path survives.
 
 ## Recovery
 

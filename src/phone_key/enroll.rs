@@ -119,6 +119,25 @@ pub(crate) fn enroll(
         )));
     }
 
+    // A replacement while the approval was being waited for must not be
+    // saved over: the re-key below writes this in-memory vault over the
+    // file, and a sync client may have put another vault at the path
+    // during the (human-paced) wait. The seed tells — nothing of ours
+    // has touched the file since the challenge was minted from it — so
+    // a seed that no longer matches aborts the enrollment before any
+    // save, leaving the replacement exactly as it landed. The window
+    // between this check and the save is the one the rollback's
+    // re-check also accepts (microseconds), not the minutes an approval
+    // can take.
+    let on_disk = kdf_seed::read_kdf_seed(&config.path)?;
+    if on_disk != proof {
+        return Err(Error::new(
+            "the vault file changed while its key creation approval was being waited for (a sync \
+             client may have replaced it); nothing was re-keyed and nothing was enrolled — the \
+             file stands as it is. Re-run the command to ask again.",
+        ));
+    }
+
     // 3. Re-key. If the save fails the vault type restores its previous
     //    factor in memory and the file on disk is untouched.
     let recording = Arc::new(RecordingSource {
@@ -378,6 +397,57 @@ mod tests {
             }
             self.inner.respond(request)
         }
+    }
+
+    /// A holder that answers the create-key approval while a sync client
+    /// replaces the vault file — the mid-approval replacement the
+    /// enrollment must never save over.
+    struct ReplacingDuringApproval {
+        replacement: std::path::PathBuf,
+        target: String,
+        inner: Arc<MockPhone>,
+    }
+
+    impl ResponseSource for ReplacingDuringApproval {
+        fn respond(&self, request: &PhoneRequest) -> Result<Answer, ResponseError> {
+            let answer = self.inner.respond(request)?;
+            if request.operation == Operation::EnrollKey {
+                std::fs::copy(&self.replacement, &self.target).unwrap();
+            }
+            Ok(answer)
+        }
+    }
+
+    #[test]
+    fn a_file_replaced_while_the_approval_is_waited_for_is_never_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _) = plain_vault(dir.path());
+        let phone = Arc::new(MockPhone::new(&SECRET));
+        let replacement = dir.path().join("replacement.kdbx");
+        KeepassVault::new(replacement.to_str().unwrap(), "other-pw", None, None).unwrap();
+        let replacement_bytes = std::fs::read(&replacement).unwrap();
+
+        let replacing = Arc::new(ReplacingDuringApproval {
+            replacement,
+            target: config.path.clone(),
+            inner: phone.clone(),
+        });
+        let mut vault = KeepassVault::open("master-pw", &config.path, None, None).unwrap();
+        let err = enroll(&config, &mut vault, "master-pw", "work", replacing.clone()).unwrap_err();
+        assert!(
+            err.message
+                .contains("changed while its key creation approval was being waited for"),
+            "{}",
+            err.message
+        );
+        // The replacement stands, byte for byte — the re-key never saved
+        // over it — and no save was ever asked for.
+        assert_eq!(std::fs::read(&config.path).unwrap(), replacement_bytes);
+        assert_eq!(
+            phone.asked().len(),
+            1,
+            "the create-key approval was answered; no save followed"
+        );
     }
 
     #[test]
