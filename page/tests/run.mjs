@@ -295,43 +295,52 @@ if (process.argv.includes("--write-fixture")) {
   const save = { vault_id: VAULT, operation: { kind: "save" } };
   const unlock = { vault_id: VAULT, operation: { kind: "unlock" } };
 
-  pureTest("staging leaves the held key untouched until promotion", () => {
+  pureTest("staging appends: outstanding generations never displace one another", () => {
+    // Two tabs can each have an enrollment mid-ceremony; displacing one
+    // would void the response the other is about to release. Staging
+    // appends, and the generations are settled only by their own proofs.
     const record = { rkid: "k1", keys: { [VAULT]: held } };
-    const next = pk.stageKey(record, VAULT, staged);
-    assertEq(pk.heldKeyOf(next, VAULT), held, "the held key is unchanged");
-    assertEq(pk.stagedKey(next, VAULT), staged, "the staged key sits beside it");
+    const withOne = pk.stageKey(record, VAULT, staged);
+    assertEq(pk.heldKeyOf(withOne, VAULT), held, "the held key is unchanged");
+    assertEq(pk.stagedKeys(withOne, VAULT).length, 1, "one outstanding generation");
+    const other = pk.newKeyRecord(VAULT, "work", "other-tab-key");
+    const withTwo = pk.stageKey(withOne, VAULT, other);
+    assertEq(pk.stagedKeys(withTwo, VAULT).length, 2, "the second tab's generation is appended");
+    assertEq(pk.stagedKeys(withTwo, VAULT)[0], staged, "the first survives beside it");
+    assertEq(pk.heldKeyOf(withTwo, VAULT), held, "the held key still answers");
     assertEq(pk.heldKeyOf(record, VAULT), held, "pure: the input record is untouched");
-    assert(!pk.stagedKey(record, VAULT), "pure: nothing staged in the input");
+    // A record from before the list shape carried at most one generation:
+    // it is normalized on read.
+    const legacy = { rkid: "k1", staged: { [VAULT]: staged } };
+    assertEq(pk.stagedKeys(legacy, VAULT).length, 1, "a single-object record reads as a list");
+    assertEq(pk.stagedKeys(legacy, VAULT)[0], staged, "carrying the same generation");
   });
 
-  pureTest("a save is the held key's to answer, and promotes nothing (passlane#89)", () => {
+  pureTest("a save is the held key's to answer, and moves nothing (passlane#89)", () => {
     // Under the one-approval enrollment there is no save approval: a
     // save's challenge is a fresh seed that proves no write, so the
-    // held key answers it and a staged challenger is dropped — the save
-    // follows an open the held key answered, so the challenger's
-    // enrollment did not complete.
+    // held key answers it — and proves nothing about an outstanding
+    // generation, which stays exactly where it is.
     const record = pk.stageKey({ rkid: "k1", keys: { [VAULT]: held } }, VAULT, staged);
     const which = pk.keyDecision(record, save);
     assertEq(which.key, held, "the held key answers the save");
     assertEq(which.promote, false, "a save promotes nothing");
-    assertEq(which.dropStaged, true, "the challenger is dropped with it");
-    const next = pk.dropStagedKey(record, VAULT, which.stagedId);
-    assertEq(pk.heldKeyOf(next, VAULT), held, "the held key survives");
+    assertEq(pk.stagedKeys(record, VAULT).length, 1, "the challenger stays outstanding");
   });
 
-  pureTest("a vault with only a staged key has nothing to answer a save with", () => {
+  pureTest("a vault with only an outstanding key has nothing to answer a save with", () => {
     // No key was ever held and the first enrollment's answer is what
-    // promotes; a staged key alone answers no save (the pre-#89 second
-    // approval is gone, and the app was never released with it).
+    // promotes; an outstanding key alone answers no save (the pre-#89
+    // second approval is gone, and the app was never released with it).
     const record = pk.stageKey({ rkid: "k1" }, VAULT, staged);
-    assertEq(pk.keyDecision(record, save), null, "a save is not a staged key's to answer");
+    assertEq(pk.keyDecision(record, save), null, "a save is not an outstanding key's to answer");
   });
 
   pureTest("the first enrollment's answer promotes its key, and the next unlock is answerable (passlane#89)", () => {
     // One approval, no key held before it: the enroll_key answer re-keyed
     // the vault (its challenge is the seed the write uses), so it
-    // promotes the staged key — no save follows to do it — and the
-    // vault's first unlock then finds a held key.
+    // promotes the key — no save follows to do it — and the vault's
+    // first unlock then finds a held key.
     const record = pk.stageKey({ rkid: "k1" }, VAULT, staged);
     assertEq(
       pk.keyDecision(record, unlock),
@@ -340,11 +349,11 @@ if (process.argv.includes("--write-fixture")) {
     );
     const promoted = pk.promoteFirstStagedKey(record, VAULT, staged.id);
     assertEq(pk.heldKeyOf(promoted, VAULT), staged, "the enrollment answer made it the held key");
-    assert(!pk.stagedKey(promoted, VAULT), "nothing stays staged");
+    assertEq(pk.stagedKeys(promoted, VAULT).length, 0, "nothing stays outstanding");
     const which = pk.keyDecision(promoted, unlock);
     assertNotEq(which, null, "the first unlock is answerable");
     assertEq(which.key, staged, "by the promoted key");
-    assertEq(which.dropStaged, false, "no staged generation left to drop");
+    assertEq(which.promote, false, "a plain unlock after promotion moves nothing");
   });
 
   pureTest("a losing enrollment's answer never takes the working key (passlane#89 overlap)", () => {
@@ -365,73 +374,132 @@ if (process.argv.includes("--write-fixture")) {
       VAULT,
       first.id
     );
-    // The second enrollment answered while a key was held: staged only.
+    // The second enrollment answered while a key was held: outstanding.
     const afterSecond = pk.promoteFirstStagedKey(
       pk.stageKey(afterFirst, VAULT, second),
       VAULT,
       second.id
     );
     assertEq(pk.heldKeyOf(afterSecond, VAULT), first, "the working key is still held");
-    assertEq(pk.stagedKey(afterSecond, VAULT), second, "the challenger waits, staged");
+    assertEq(pk.stagedKeys(afterSecond, VAULT).length, 1, "the challenger waits, outstanding");
 
     // The first write won: the unlock carries the first enrollment's
-    // seed, so the working key answers and the challenger is dropped.
+    // seed — not the challenger's — so the working key answers and the
+    // challenger stays where it is, inert: its seed is on no file.
     const atFirst = pk.keyDecision(
       afterSecond,
       { vault_id: VAULT, operation: { kind: "unlock" }, challenge: c1 }
     );
     assertEq(atFirst.key, first, "the held key answers its own vault");
-    assertEq(atFirst.dropStaged, true, "the losing enrollment's key is dropped");
+    assertEq(pk.stagedKeys(afterSecond, VAULT).length, 1, "the loser is left in place");
 
     // The second write won: the unlock carries the second enrollment's
-    // seed, so the staged key answers and is promoted by it.
+    // seed, so the challenger answers and is promoted by it.
     const atSecond = pk.keyDecision(
       afterSecond,
       { vault_id: VAULT, operation: { kind: "unlock" }, challenge: c2 }
     );
-    assertEq(atSecond.key, second, "the staged key answers its own write's vault");
+    assertEq(atSecond.key, second, "the outstanding key answers its own write's vault");
     assertEq(atSecond.promote, true, "and the unlock promotes it");
 
     // A rotated seed — any unlock after a save — matches neither: the
-    // held key answers, as it always did.
+    // held key answers, as it always did, and nothing moves.
     const rotated = pk.keyDecision(
       afterSecond,
       { vault_id: VAULT, operation: { kind: "unlock" }, challenge: "ff".repeat(32) }
     );
     assertEq(rotated.key, first, "a save's fresh seed is not any enrollment's");
-    assertEq(rotated.dropStaged, true, "the challenger is still dropped");
+    assertEq(pk.stagedKeys(afterSecond, VAULT).length, 1, "nothing was removed by it");
   });
 
-  pureTest("promote and drop bind to the generation they were decided about", () => {
+  pureTest("two tabs' enrollments survive their stage-before-seal interleave", () => {
+    // Tab B stages while tab A waits for its passkey: A's key must still
+    // be there when A's answer is sealed — displacing it would release a
+    // response computed with a key this page no longer stores.
+    const a = pk.newKeyRecord(VAULT, "work", "tab-a-key");
+    const b = pk.newKeyRecord(VAULT, "work", "tab-b-key");
+    b.enrolledChallenge = "33".repeat(32);
+    // Both tabs staged (B last); the vault held no key.
+    const both = pk.stageKey(pk.stageKey({ rkid: "k1" }, VAULT, a), VAULT, b);
+    assertEq(pk.stagedKeys(both, VAULT).length, 2, "both generations are outstanding");
+    // Tab A seals first: its answer promotes A — it is still there to
+    // promote — and B survives outstanding, waiting for its own proof.
+    const afterA = pk.promoteFirstStagedKey(both, VAULT, a.id);
+    assertEq(pk.heldKeyOf(afterA, VAULT), a, "the sealing tab's key is held");
+    assertEq(pk.stagedKeys(afterA, VAULT).length, 1, "the other tab's generation survives");
+    assertEq(pk.stagedKeys(afterA, VAULT)[0], b, "exactly the other tab's");
+    // Tab B's write can still win: the unlock carrying B's seed promotes
+    // it over A.
+    const atB = pk.keyDecision(
+      afterA,
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: b.enrolledChallenge }
+    );
+    assertEq(atB.key, b, "the surviving generation answers its own write");
+  });
+
+  pureTest("a stale unlock approved after a removal and re-enrollment keeps the replacement (delayed unlock)", () => {
+    // An unlock request minted while the old key still protected the
+    // vault, approved only after 'hwkey remove --secret' and a fresh
+    // enrollment wrote the replacement: the stale challenge selects the
+    // held key (whose answer is simply wrong, and refused by the CLI),
+    // and the replacement must survive it — the next unlock carries the
+    // replacement's own seed and promotes it.
+    const old = pk.newKeyRecord(VAULT, "work", "old-key");
+    const fresh = pk.newKeyRecord(VAULT, "work", "replacement-key");
+    const staleChallenge = "aa".repeat(32); // the seed the vault carried before the removal
+    fresh.enrolledChallenge = "bb".repeat(32); // the replacement's own write
+    const afterRemoval = pk.promoteFirstStagedKey(
+      pk.stageKey({ rkid: "k1", keys: { [VAULT]: old } }, VAULT, fresh),
+      VAULT,
+      fresh.id
+    );
+    // The stale unlock is approved: the old key answers it — wrongly,
+    // but that is the CLI's refusal to make — and nothing is removed.
+    const stale = pk.keyDecision(
+      afterRemoval,
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: staleChallenge }
+    );
+    assertEq(stale.key, old, "the held key answers the stale unlock");
+    assertEq(pk.stagedKeys(afterRemoval, VAULT).length, 1, "the replacement is untouched");
+    // The next unlock — the replacement's own write on the file — finds
+    // and promotes it.
+    const freshOpen = pk.keyDecision(
+      afterRemoval,
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: fresh.enrolledChallenge }
+    );
+    assertEq(freshOpen.key, fresh, "the replacement answers the vault that needs it");
+    assertEq(freshOpen.promote, true, "and becomes the held key");
+  });
+
+  pureTest("a promotion binds to the generation it was decided about", () => {
     const record = pk.stageKey({ rkid: "k1", keys: { [VAULT]: held } }, VAULT, staged);
-    // Another tab replaced the staged key before the decision persisted.
+    // Another tab staged a second generation before the decision
+    // persisted: a decision about the first moves neither the second
+    // nor itself by mistake.
     const newer = pk.newKeyRecord(VAULT, "work", "newer-key");
-    const replaced = pk.stageKey(record, VAULT, newer);
-    const promoted = pk.promoteStagedKey(replaced, VAULT, staged.id);
-    assertEq(pk.heldKeyOf(promoted, VAULT), held, "an older decision promotes nothing");
-    assertEq(pk.stagedKey(promoted, VAULT), newer, "the newer generation stays staged");
-    const dropped = pk.dropStagedKey(replaced, VAULT, staged.id);
-    assertEq(pk.stagedKey(dropped, VAULT), newer, "an older decision drops nothing");
-    // The generation's own decision still applies.
-    const ok = pk.dropStagedKey(replaced, VAULT, newer.id);
-    assert(!pk.stagedKey(ok, VAULT), "the matching generation is dropped");
+    const both = pk.stageKey(record, VAULT, newer);
+    const promoted = pk.promoteStagedKey(both, VAULT, staged.id);
+    assertEq(pk.heldKeyOf(promoted, VAULT), staged, "the decision's own generation is promoted");
+    assertEq(pk.stagedKeys(promoted, VAULT).length, 1, "exactly one generation is consumed");
+    assertEq(pk.stagedKeys(promoted, VAULT)[0], newer, "the other tab's generation is untouched");
+    // A decision about a generation that is no longer there promotes
+    // nothing (an older tab's decision arriving late).
+    const late = pk.promoteStagedKey(both, VAULT, "an-id-no-longer-outstanding");
+    assertEq(late, both, "an unknown generation changes nothing");
   });
 
-  pureTest("an unlock answers with the held key and drops a staged one", () => {
+  pureTest("an unlock answered by the held key removes nothing", () => {
+    // The held key answering proves nothing about the outstanding
+    // generations: its own write may have landed moments later, so they
+    // stay for the unlock that carries their seeds.
     const record = pk.stageKey({ rkid: "k1", keys: { [VAULT]: held } }, VAULT, staged);
     const which = pk.keyDecision(record, unlock);
     assertEq(which.key, held, "the held key answers the unlock");
-    assertEq(which.dropStaged, true, "the staged one is dead: the vault opened with the old key");
-    // The drop binds to the staged generation's id — which is NOT the
-    // answering (held) key's id.
-    assertEq(which.stagedId, staged.id, "the decision carries the staged generation");
-    assertNotEq(which.stagedId, which.key.id, "a different id than the answering key's");
-    const next = pk.dropStagedKey(record, VAULT, which.stagedId);
-    assertEq(pk.heldKeyOf(next, VAULT), held, "the held key survives");
-    assert(!pk.stagedKey(next, VAULT), "the staged key is gone");
+    assertEq(which.promote, false, "an unlock without a challenge match promotes nothing");
+    assertEq(pk.stagedKeys(record, VAULT).length, 1, "the outstanding generation is untouched");
   });
 
-  pureTest("a save without a staged key is the held key's, unpromoted", () => {
+  pureTest("a save without an outstanding key is the held key's, unpromoted", () => {
     const record = { rkid: "k1", keys: { [VAULT]: held } };
     const which = pk.keyDecision(record, save);
     assertEq(which.key, held, "the held key answers");

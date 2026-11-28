@@ -191,16 +191,19 @@ approve what is perceptibly one action, twice. The recorded decision:
   real. The Phase 0 **approval page** (in this repo, deployed with the
   CLI) had one lifecycle rule to move: it staged the new key at the
   enrollment and promoted it only when a *save* request arrived — the
-  old second approval, which no longer exists. The page now promotes a
-  staged key at the enrollment answer while the vault holds no key (the
-  write that answer authorized is the only one that can have landed);
-  when a key is already held, the challenger stays staged and the first
-  **unlock** settles it — its challenge is the winning write's seed, so
-  it promotes the key whose enrollment challenge it carries, and any
-  other unlock keeps the held key answering. An enrollment whose write
-  loses (a concurrent enrollment's write won; the CLI refused to save
-  over a replaced file) therefore never takes the working key away
-  (`page/js/approve.js`, `page/js/phonekey.js`).
+  old second approval, which no longer exists. The page now keeps each
+  enrollment's key as an *outstanding generation*: the enrollment answer
+  promotes it while the vault holds no key (that write is the only one
+  that can have landed); with a key already held, the generation waits
+  for the first unlock whose challenge is its own enrollment challenge —
+  that seed only exists on the file its write left — and nothing else
+  ever removes one. A losing enrollment (a concurrent write won; the CLI
+  refused to save over a replaced file), a displaced one (another tab's
+  enrollment staged in between), and a stale unlock approved after a
+  removal and re-enrollment all leave the working key and the
+  replacement standing; a generation whose write never landed is inert
+  (its seed is on no file, so no request matches it) —
+  `page/js/approve.js`, `page/js/phonekey.js`.
 - **The security note, accepted**: the single answer's lifetime is
   "valid until the next save" — identical to a normal open approval's
   answer, which the session agent holds and `unlock --session` extends

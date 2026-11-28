@@ -24,7 +24,6 @@ import {
   answerForDecision,
   computeResponse,
   describeOperation,
-  dropStagedKey,
   generateSecret,
   importSecret,
   isPhoneKeyOperation,
@@ -590,29 +589,27 @@ async function main() {
         // This answer re-keyed the vault (passlane#89: the request's
         // challenge is the seed that write uses, and no save approval
         // follows), so it is the enrollment's last step — but it
-        // promotes the staged key only while the vault holds no key. A
-        // held key means another enrollment is in play: this answer's
-        // write can still lose to it (the CLI refuses to save over a
-        // changed file), and then the held key must keep answering. The
-        // proof either way is the first unlock: one whose challenge is
-        // this enrollment's own promotes the staged key; any other
-        // drops it.
+        // promotes the key only while the vault holds no key. A held key
+        // means another enrollment is in play: this answer's write can
+        // still lose to it (the CLI refuses to save over a changed
+        // file), and then the held key must keep answering. The proof
+        // either way is the first unlock: one whose challenge is this
+        // enrollment's own promotes the key; any other leaves it
+        // outstanding, inert until its challenge appears on a file.
         pendingTransition = {
           key: enrolled.keyRecord,
           promote: true,
           onlyWhenVacant: true,
-          dropStaged: false,
-          stagedId: enrolled.keyRecord.id,
         };
       } else if (decision === "allow" && phoneKeyRequest) {
         const which = keyDecision(record, body);
         if (which) {
           answerHex = toHex(await computeResponse(which.key.key, challengeBytes(body)));
-          // The transitions this answer implies are persisted only after
+          // The promotion this answer implies is persisted only after
           // the assertion succeeds (below), and bound to the exact key
           // generation the answer was computed with — a cancelled
-          // passkey prompt changes nothing, and a key another tab staged
-          // in between is neither promoted nor dropped by this decision.
+          // passkey prompt changes nothing, and a generation another
+          // tab staged in between is never moved by this decision.
           pendingTransition = which;
         }
       }
@@ -641,18 +638,10 @@ async function main() {
       }
       if (pendingTransition) {
         await mutateApprover(record.rkid, (current) => {
-          let next = current;
-          if (pendingTransition.promote) {
-            next = pendingTransition.onlyWhenVacant
-              ? promoteFirstStagedKey(next, body.vault_id, pendingTransition.key.id)
-              : promoteStagedKey(next, body.vault_id, pendingTransition.key.id);
-          }
-          if (pendingTransition.dropStaged) {
-            // The staged generation's id, not the held key's that
-            // answered: the drop forgets the abandoned enrollment.
-            next = dropStagedKey(next, body.vault_id, pendingTransition.stagedId);
-          }
-          return next;
+          if (!pendingTransition.promote) return current;
+          return pendingTransition.onlyWhenVacant
+            ? promoteFirstStagedKey(current, body.vault_id, pendingTransition.key.id)
+            : promoteStagedKey(current, body.vault_id, pendingTransition.key.id);
         });
       }
       $("response").value = blob;

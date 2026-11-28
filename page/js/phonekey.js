@@ -174,37 +174,51 @@ export function newKeyRecord(vaultId, vaultName, hmacKey, now = Date.now()) {
   };
 }
 
-// -- the staged-key lifecycle -------------------------------------------------
+// -- the outstanding-enrollment lifecycle -------------------------------------
 //
 // An enrollment creates a key and must be able to answer with it from the
 // moment its sheet is confirmed — but the vault keeps opening with the old
-// key until the enrollment completes. So a fresh key is *staged* beside
-// the held one, and the rules that move it are:
+// key until the enrollment completes. So each enrollment's key is kept as
+// an *outstanding generation* beside the held one, and the rules that
+// move them are:
 //
 //  - the first enrollment's answer promotes its key (passlane#89: that
 //    answer re-keys the vault — the request's challenge is the seed the
 //    write uses — and no key was held before it, so the write is the
 //    only one that can have landed);
-//  - an enrollment answered while a key is already held leaves its key
-//    staged: the write it authorizes can still be lost (a concurrent
-//    enrollment's write won, or the CLI refused to save over a replaced
-//    file), so the proof is the first unlock — one whose challenge is
-//    the enrollment's own promotes the staged key (that seed is only on
-//    the file the enrollment's write left); any other request answers
-//    with the held key and drops the staged one (the vault demonstrably
-//    still opens with the old one).
+//  - an enrollment answered while a key is already held stays
+//    outstanding: the write it authorizes can still be lost (a
+//    concurrent enrollment's write won, or the CLI refused to save over
+//    a replaced file), so the proof is the first unlock — one whose
+//    challenge is the enrollment's own promotes the generation (that
+//    seed is only on the file the enrollment's write left); any other
+//    request answers with the held key.
 //
-// Every enrollment challenge is therefore write-bound (the app has never
-// been released, so no pre-#89 CLI's standing-seed enrollments exist), and
-// no request promotes a staged key except the unlock that proves its
-// write. An aborted ceremony — a declined replacement, a failed
-// read-back, a cancelled passkey — never destroys a working factor, and
-// neither does a losing enrollment: the held key answers until an
-// unlock's challenge proves the replacement's write landed.
+// Nothing else ever removes an outstanding generation. A request the
+// held key answers proves nothing about them — its own write may land
+// moments later, and a stale unlock minted before a removal and a
+// re-enrollment can still be approved after them — so the old
+// "held-key unlock drops the staged key" cleanup would destroy working
+// replacements. A generation whose write never landed is inert instead:
+// its challenge is a seed no file carries, so no request ever matches
+// it, and it costs only the bytes of its record. Staging appends for
+// the same reason: two tabs' enrollments answered out of order must
+// both survive to their own proofs, and displacing one would void the
+// response it already computed. Every enrollment challenge is
+// write-bound (the app has never been released, so no pre-#89 CLI's
+// standing-seed enrollments exist), so an aborted ceremony — a declined
+// replacement, a failed read-back, a cancelled passkey — never destroys
+// a working factor, and neither does a losing or a displaced one: the
+// held key answers until an unlock's challenge proves another write
+// landed.
 
-/** The key staged for one vault by an unfinished enrollment, if any. */
-export function stagedKey(record, vaultId) {
-  return record?.staged?.[vaultId] ?? null;
+/** The outstanding enrollment generations for one vault, oldest first.
+ *  A record written before the list shape carried at most one —
+ *  normalized here. */
+export function stagedKeys(record, vaultId) {
+  const raw = record?.staged?.[vaultId];
+  if (Array.isArray(raw)) return raw;
+  return raw ? [raw] : [];
 }
 
 /** The vault's held key, if any (`keys`, not `staged`). */
@@ -212,86 +226,86 @@ export function heldKeyOf(record, vaultId) {
   return record?.keys?.[vaultId] ?? null;
 }
 
-/** Stage a freshly created, sheet-confirmed key beside the held one.
- *  Pure: returns the next record. */
-export function stageKey(record, vaultId, keyRecord) {
-  return { ...record, staged: { ...(record.staged ?? {}), [vaultId]: keyRecord } };
+/** The record's `staged` map with one vault's generation list replaced
+ *  (an emptied list removes the entry). */
+function withStagedList(record, vaultId, list) {
+  const staged = { ...(record.staged ?? {}) };
+  if (list.length) staged[vaultId] = list;
+  else delete staged[vaultId];
+  return staged;
 }
 
-/** Promote the staged key to the vault's held key: the request that
- *  answered with it proved its write — an unlock whose challenge is the
- *  key's own enrollment challenge, or the first enrollment's answer
- *  when no key was held. Bound to `expectedId` — the generation the
- *  answer was computed with: if another tab replaced the staged key in
- *  between, this leaves the newer one alone. Pure: returns the next
+/** Stage a freshly created, sheet-confirmed key as an outstanding
+ *  generation for the vault. Appending — never displacing — is the
+ *  point: another tab's enrollment answered between this one's staging
+ *  and its seal must not erase this key (its response is already
+ *  computed and about to be released), and this one's staging must not
+ *  erase that other's either; each generation is settled only by its
+ *  own proof. Pure: returns the next record. */
+export function stageKey(record, vaultId, keyRecord) {
+  return {
+    ...record,
+    staged: { ...(record.staged ?? {}), [vaultId]: [...stagedKeys(record, vaultId), keyRecord] },
+  };
+}
+
+/** Promote one outstanding generation to the vault's held key: the
+ *  request that answered with it proved its write — an unlock whose
+ *  challenge is the key's own enrollment challenge, or the first
+ *  enrollment's answer when no key was held. Bound to `expectedId` —
+ *  the generation the answer was computed with: another generation is
+ *  never moved by a decision about this one. Pure: returns the next
  *  record. */
 export function promoteStagedKey(record, vaultId, expectedId) {
-  const staged = stagedKey(record, vaultId);
-  if (!staged || staged.id !== expectedId) return record;
-  const rest = { ...record.staged };
-  delete rest[vaultId];
-  return { ...record, keys: { ...(record.keys ?? {}), [vaultId]: staged }, staged: rest };
+  const list = stagedKeys(record, vaultId);
+  const found = list.find((k) => k.id === expectedId);
+  if (!found) return record;
+  return {
+    ...record,
+    keys: { ...(record.keys ?? {}), [vaultId]: found },
+    staged: withStagedList(record, vaultId, list.filter((k) => k.id !== expectedId)),
+  };
 }
 
-/** The first enrollment's answer promotes its staged key — but only
- *  while the vault holds no key: a held key means another enrollment
- *  completed first (or an older one is still working), and this
- *  answer's write may still lose to it. The staged key then waits for
- *  the unlock whose challenge is its own (that seed only exists on the
- *  file this enrollment's write left) and is dropped by any other.
- *  Bound to `expectedId` like [`promoteStagedKey`]. Pure. */
+/** The first enrollment's answer promotes its outstanding key — but
+ *  only while the vault holds no key: a held key means another
+ *  enrollment completed first (or an older one is still working), and
+ *  this answer's write may still lose to it. The key then waits for the
+ *  unlock whose challenge is its own. Bound to `expectedId` like
+ *  [`promoteStagedKey`]. Pure. */
 export function promoteFirstStagedKey(record, vaultId, expectedId) {
   if (heldKeyOf(record, vaultId)) return record;
   return promoteStagedKey(record, vaultId, expectedId);
 }
 
-/** Forget the staged key: the vault just opened with the held one, so
- *  the enrollment that staged it never completed. Bound to `expectedId`
- *  the same way [`promoteStagedKey`] is, so a newer generation another
- *  tab staged is not discarded by a decision made about the old one.
- *  Pure. */
-export function dropStagedKey(record, vaultId, expectedId) {
-  const staged = stagedKey(record, vaultId);
-  if (!staged || staged.id !== expectedId) return record;
-  const rest = { ...record.staged };
-  delete rest[vaultId];
-  return { ...record, staged: rest };
-}
-
 /**
- * Which key answers an unlock or save request, and what the answer does
- * to a staged key — the lifecycle rules above, pure so the node tests
- * pin them. Enrollment requests are not answered from here at all: their
- * ceremony builds a key and stages it.
+ * Which key answers an unlock or save request, and whether the answer
+ * promotes an outstanding generation — the lifecycle rules above, pure
+ * so the node tests pin them. Enrollment requests are not answered from
+ * here at all: their ceremony builds a key and stages it.
  *
- * An unlock whose challenge is the staged key's own enrollment challenge
- * promotes it: under the one-approval enrollment (passlane#89) that
- * challenge is the KDF seed the re-key write generated, so a file
- * carrying it is the file that write left — the enrollment's proof. A
- * save never promotes anything: its challenge is a fresh seed that says
- * nothing about any write, so the held key answers it — the vault was
- * opened with that key, and the staged challenger's enrollment did not
- * complete (there is no save approval that could complete it). Returns
- * `{ key, promote, dropStaged, stagedId }`, or `null` when this record
- * holds nothing that could answer.
+ * An unlock whose challenge is an outstanding generation's own
+ * enrollment challenge promotes it: under the one-approval enrollment
+ * (passlane#89) that challenge is the KDF seed the re-key write
+ * generated, so a file carrying it is the file that write left — the
+ * enrollment's proof. Anything else is the held key's to answer, and it
+ * proves nothing about the outstanding generations, which stay exactly
+ * where they are. Returns `{ key, promote }`, or `null` when this
+ * record holds nothing that could answer.
  */
 export function keyDecision(record, body) {
   const held = heldKeyOf(record, body.vault_id);
-  const staged = stagedKey(record, body.vault_id);
-  if (
-    body.operation?.kind === "unlock" &&
-    body.challenge &&
-    staged?.enrolledChallenge === body.challenge
-  ) {
-    // The staged key's own write, proven: the unlock's seed is the seed
-    // the enrollment's re-key used, so the vault needs this key now.
-    return { key: staged, promote: true, dropStaged: false, stagedId: staged.id };
+  if (body.operation?.kind === "unlock" && body.challenge) {
+    // The generation whose write is on the file, proven: the unlock's
+    // seed is the seed the enrollment's re-key used, so the vault needs
+    // this key now — and only this evidence ever promotes one.
+    const found = stagedKeys(record, body.vault_id).find(
+      (k) => k.enrolledChallenge === body.challenge
+    );
+    if (found) return { key: found, promote: true };
   }
   if (!held) return null;
-  // The key that answers is the held one; the staged generation to
-  // forget is the staged one — two different ids, and the drop binds to
-  // the latter.
-  return { key: held, promote: false, dropStaged: !!staged, stagedId: staged?.id ?? null };
+  return { key: held, promote: false };
 }
 
 /**
