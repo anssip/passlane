@@ -84,13 +84,24 @@ impl PhoneKeyConfig {
     /// re-run that consumes an approval given to the first) asks the
     /// holder under the same id the first one did — and a renamed vault
     /// keeps it, since the path does not move. 32 hex characters.
+    ///
+    /// The path is hashed in its **canonical** form (`.`/`..` segments
+    /// and symlinks resolved — the vault file exists by the time an
+    /// enrollment or a registration derives this), so spellings that
+    /// resolve to the same vault derive the one id: a vault created
+    /// through `/dir/./v.kdbx` and the same file registered through
+    /// `/dir/v.kdbx` are one vault to the holder, not two. A path that
+    /// does not resolve is hashed as given.
     pub fn assigned_vault_uid(holder_kid: &str, path: &str) -> String {
         use sha2::{Digest, Sha256};
+        let canonical = std::fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| path.to_string());
         let mut hasher = Sha256::new();
         hasher.update(b"passlane phone-held-key vault uid v1");
         hasher.update(holder_kid.as_bytes());
         hasher.update(b"\0");
-        hasher.update(path.as_bytes());
+        hasher.update(canonical.as_bytes());
         passlane_approval::encoding::hex_encode(&hasher.finalize()[..16])
     }
 }

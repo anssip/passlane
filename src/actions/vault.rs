@@ -580,14 +580,12 @@ pub(crate) fn register_phone_protected_vault(
 ) -> Result<PhoneKeyConfig, Error> {
     let phone_key = PhoneKeyConfig {
         holder_kid: holder_kid.to_string(),
-        // Canonical, so equivalent spellings of the same location —
-        // `./vault.kdbx`, a symlinked directory — derive the same id the
-        // enrollment did: the id hashes the path bytes, and the holder
-        // keyed its secret under the enrollment's form.
-        vault_uid: Some(PhoneKeyConfig::assigned_vault_uid(
-            holder_kid,
-            &canonical(path),
-        )),
+        // Canonical inside the derivation, so equivalent spellings of
+        // the same location — `./vault.kdbx`, a symlinked directory —
+        // derive the same id the enrollment did: the id hashes the
+        // path's canonical bytes, and the holder keyed its secret under
+        // the enrollment's form.
+        vault_uid: Some(PhoneKeyConfig::assigned_vault_uid(holder_kid, path)),
         // The re-key happened elsewhere, on the machine that enrolled
         // the holder; what this machine knows is when the factor was
         // registered here, and that is the date 'vault info' shows.
@@ -618,17 +616,6 @@ pub(crate) fn register_phone_protected_vault(
             e.message
         ))),
     }
-}
-
-/// The path in its canonical form, for deriving a vault's holder-side
-/// id: the id hashes the path bytes, so spellings that resolve to the
-/// same file must all derive one id. The file exists by the time this
-/// runs (registration is about to open it), so canonicalization
-/// succeeds; the given path is the fallback if it somehow does not.
-fn canonical(path: &str) -> String {
-    std::fs::canonicalize(path)
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| path.to_string())
 }
 
 /// The announcement a phone-protected vault's setup ends with — the
@@ -834,7 +821,7 @@ mod tests {
         // file must exist for its canonical path; the mock phone keys
         // its secret under whatever id it was handed at enrollment).
         phone_enrolled_vault(path_str, "enrolled-elsewhere", &phone);
-        let uid = PhoneKeyConfig::assigned_vault_uid(KID, &canonical(path_str));
+        let uid = PhoneKeyConfig::assigned_vault_uid(KID, path_str);
         assert!(KeepassVault::open("master-pw", path_str, None, None).is_err());
 
         let mark = phone.mark();
@@ -919,7 +906,7 @@ mod tests {
         let path = dir.path().join("vault.kdbx");
         let path_str = path.to_str().unwrap();
         let phone = Arc::new(MockPhone::new(&SECRET));
-        let uid = PhoneKeyConfig::assigned_vault_uid(KID, &canonical(path_str));
+        let uid = PhoneKeyConfig::assigned_vault_uid(KID, path_str);
         phone_enrolled_vault(path_str, &uid, &phone);
 
         // The right id, but a phone whose key is not the vault's.
@@ -938,8 +925,8 @@ mod tests {
 
     #[test]
     fn registering_through_an_equivalent_path_spelling_finds_the_key() {
-        // The holder-side id hashes the path bytes, so `./`-segments (and
-        // symlinks) spelling the same location must derive the same id
+        // The holder-side id hashes the canonical path, so `./`-segments
+        // (and symlinks) spelling the same location derive the same id
         // the enrollment did — otherwise the phone would not recognize a
         // vault that never moved.
         let dir = tempfile::tempdir().unwrap();
@@ -947,7 +934,7 @@ mod tests {
         let path_str = path.to_str().unwrap();
         let phone = Arc::new(MockPhone::new(&SECRET));
         phone_enrolled_vault(path_str, "enrolled-elsewhere", &phone);
-        let uid = PhoneKeyConfig::assigned_vault_uid(KID, &canonical(path_str));
+        let uid = PhoneKeyConfig::assigned_vault_uid(KID, path_str);
 
         let dotted = format!("{}/./vault.kdbx", dir.path().to_str().unwrap());
         let holder = Arc::new(KeyedByVault {
@@ -961,6 +948,42 @@ mod tests {
             registered.vault_uid.as_deref(),
             Some(uid.as_str()),
             "the spelling did not change the derived id"
+        );
+    }
+
+    #[test]
+    fn a_vault_created_at_a_dotted_path_registers_under_the_same_id() {
+        // Creation and registration derive the one id — canonically — so
+        // a vault created through a `./`-spelled path and later
+        // registered through its plain form are one vault to the holder,
+        // not two.
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("vault.kdbx");
+        let plain_str = plain.to_str().unwrap();
+        let dotted = format!("{}/./vault.kdbx", dir.path().to_str().unwrap());
+        let phone = Arc::new(MockPhone::new(&SECRET));
+
+        let created = create_vault_with_phone_key(
+            &plain_config(std::path::Path::new(&dotted)),
+            "master-pw",
+            KID.to_string(),
+            phone.clone(),
+            &|_| Ok(()),
+        )
+        .unwrap();
+
+        // The phone holds the created key under that id; registering the
+        // same file through the plain spelling asks under it and opens.
+        let holder = Arc::new(KeyedByVault {
+            vault_id: created.vault_uid.clone().unwrap(),
+            inner: phone,
+        });
+        let registered =
+            register_phone_protected_vault("work", plain_str, None, "master-pw", KID, holder)
+                .unwrap();
+        assert_eq!(
+            registered.vault_uid, created.vault_uid,
+            "creation and registration derive the same id"
         );
     }
 

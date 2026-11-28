@@ -117,10 +117,13 @@ still works once an agent is running.
 4. The registry records only *which holder* to ask —
    `phone_key: { holder_kid, vault_uid, enrolled_at }` — never anything
    secret. `vault_uid` is the vault's holder-side identity: derived
-   from the holder and the vault's path, so a resumed enrollment asks
-   under the same id the first run did, and `passlane vault rename`
-   (which changes the name) does not orphan the holder's key — requests
-   carry the uid, and the name only ever for display.
+   from the holder and the vault's path (in its canonical form, so
+   `./`-segments and symlinks spelling the same location derive the
+   same id — one derivation, used by enrollment and registration
+   alike), so a resumed enrollment asks under the same id the first
+   run did, and `passlane vault rename` (which changes the name) does
+   not orphan the holder's key — requests carry the uid, and the name
+   only ever for display.
 
 If anything fails along the way (a refusal, an abandoned sheet, a
 registry that cannot be written), the re-key is rolled back and the

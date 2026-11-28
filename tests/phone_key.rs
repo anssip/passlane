@@ -540,16 +540,20 @@ impl World {
 }
 
 /// The holder-side identity, derived exactly as the CLI's
-/// `PhoneKeyConfig::assigned_vault_uid` derives it. Duplicated because the
-/// binary exports no library — and pinned against the registry's recorded
-/// value by the enrollment test, so a drift fails loudly.
+/// `PhoneKeyConfig::assigned_vault_uid` derives it — canonical path
+/// form included. Duplicated because the binary exports no library —
+/// and pinned against the registry's recorded value by the enrollment
+/// test, so a drift fails loudly.
 fn crate_phone_uid(holder_kid: &str, path: &str) -> String {
     use sha2::{Digest, Sha256};
+    let canonical = std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| path.to_string());
     let mut hasher = Sha256::new();
     hasher.update(b"passlane phone-held-key vault uid v1");
     hasher.update(holder_kid.as_bytes());
     hasher.update(b"\0");
-    hasher.update(path.as_bytes());
+    hasher.update(canonical.as_bytes());
     passlane_approval::encoding::hex_encode(&hasher.finalize()[..16])
 }
 
