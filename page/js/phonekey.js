@@ -194,23 +194,27 @@ export function newKeyRecord(vaultId, vaultName, hmacKey, now = Date.now()) {
 //    seed is only on the file the enrollment's write left); any other
 //    request answers with the held key.
 //
-// Nothing else ever removes an outstanding generation. A request the
-// held key answers proves nothing about them — its own write may land
-// moments later, and a stale unlock minted before a removal and a
-// re-enrollment can still be approved after them — so the old
-// "held-key unlock drops the staged key" cleanup would destroy working
-// replacements. A generation whose write never landed is inert instead:
-// its challenge is a seed no file carries, so no request ever matches
-// it, and it costs only the bytes of its record. Staging appends for
-// the same reason: two tabs' enrollments answered out of order must
-// both survive to their own proofs, and displacing one would void the
-// response it already computed. Every enrollment challenge is
-// write-bound (the app has never been released, so no pre-#89 CLI's
-// standing-seed enrollments exist), so an aborted ceremony — a declined
-// replacement, a failed read-back, a cancelled passkey — never destroys
-// a working factor, and neither does a losing or a displaced one: the
-// held key answers until an unlock's challenge proves another write
-// landed.
+// Nothing else ever removes an outstanding generation — and promotion
+// itself does not delete what it displaces: a promoting request can be
+// stale (minted before a removal and a re-enrollment, decided within
+// its window after them), so the working key it displaces is demoted
+// to outstanding, where its own enrollment challenge re-promotes it
+// when a file carries that seed again. A request the held key answers
+// proves nothing about them — its own write may land moments later, and
+// a stale unlock minted before a removal and a re-enrollment can still
+// be approved after them — so the old "held-key unlock drops the staged
+// key" cleanup would destroy working replacements. A generation whose
+// write never landed is inert instead: its challenge is a seed no file
+// carries, so no request ever matches it, and it costs only the bytes
+// of its record. Staging appends for the same reason: two tabs'
+// enrollments answered out of order must both survive to their own
+// proofs, and displacing one would void the response it already
+// computed. Every enrollment challenge is write-bound (the app has
+// never been released, so no pre-#89 CLI's standing-seed enrollments
+// exist), so an aborted ceremony — a declined replacement, a failed
+// read-back, a cancelled passkey — never destroys a working factor, and
+// neither does a losing, a displaced, or a deposed one: the held key
+// answers until an unlock's challenge proves another write landed.
 
 /** The outstanding enrollment generations for one vault, oldest first.
  *  A record written before the list shape carried at most one —
@@ -252,18 +256,24 @@ export function stageKey(record, vaultId, keyRecord) {
 /** Promote one outstanding generation to the vault's held key: the
  *  request that answered with it proved its write — an unlock whose
  *  challenge is the key's own enrollment challenge, or the first
- *  enrollment's answer when no key was held. Bound to `expectedId` —
- *  the generation the answer was computed with: another generation is
- *  never moved by a decision about this one. Pure: returns the next
- *  record. */
+ *  enrollment's answer when no key was held. The key it displaces is
+ *  **demoted, never deleted**: a promoting request can be stale (minted
+ *  before a removal and a re-enrollment, decided within its window
+ *  after them), and the working key it displaces is the one the vault's
+ *  next real open may need — its own enrollment challenge re-promotes
+ *  it when a file carries that seed again. Bound to `expectedId` — the
+ *  generation the answer was computed with: another generation is never
+ *  moved by a decision about this one. Pure: returns the next record. */
 export function promoteStagedKey(record, vaultId, expectedId) {
   const list = stagedKeys(record, vaultId);
   const found = list.find((k) => k.id === expectedId);
   if (!found) return record;
+  const displaced = heldKeyOf(record, vaultId);
+  const rest = list.filter((k) => k.id !== expectedId);
   return {
     ...record,
     keys: { ...(record.keys ?? {}), [vaultId]: found },
-    staged: withStagedList(record, vaultId, list.filter((k) => k.id !== expectedId)),
+    staged: withStagedList(record, vaultId, displaced ? [...rest, displaced] : rest),
   };
 }
 
@@ -285,13 +295,14 @@ export function promoteFirstStagedKey(record, vaultId, expectedId) {
  * here at all: their ceremony builds a key and stages it.
  *
  * An unlock whose challenge is an outstanding generation's own
- * enrollment challenge promotes it: under the one-approval enrollment
- * (passlane#89) that challenge is the KDF seed the re-key write
- * generated, so a file carrying it is the file that write left — the
- * enrollment's proof. Anything else is the held key's to answer, and it
- * proves nothing about the outstanding generations, which stay exactly
- * where they are. Returns `{ key, promote }`, or `null` when this
- * record holds nothing that could answer.
+ * enrollment challenge promotes it (demoting the held key, never
+ * deleting it — the promoting request can be stale): under the
+ * one-approval enrollment (passlane#89) that challenge is the KDF seed
+ * the re-key write generated, so a file carrying it is the file that
+ * write left. Anything else is the held key's to answer, and it proves
+ * nothing about the outstanding generations, which stay exactly where
+ * they are. Returns `{ key, promote }`, or `null` when this record
+ * holds nothing that could answer.
  */
 export function keyDecision(record, body) {
   const held = heldKeyOf(record, body.vault_id);

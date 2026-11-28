@@ -471,7 +471,7 @@ if (process.argv.includes("--write-fixture")) {
     assertEq(freshOpen.promote, true, "and becomes the held key");
   });
 
-  pureTest("a promotion binds to the generation it was decided about", () => {
+  pureTest("a promotion binds to the generation it was decided about, and deposes nothing", () => {
     const record = pk.stageKey({ rkid: "k1", keys: { [VAULT]: held } }, VAULT, staged);
     // Another tab staged a second generation before the decision
     // persisted: a decision about the first moves neither the second
@@ -480,12 +480,74 @@ if (process.argv.includes("--write-fixture")) {
     const both = pk.stageKey(record, VAULT, newer);
     const promoted = pk.promoteStagedKey(both, VAULT, staged.id);
     assertEq(pk.heldKeyOf(promoted, VAULT), staged, "the decision's own generation is promoted");
-    assertEq(pk.stagedKeys(promoted, VAULT).length, 1, "exactly one generation is consumed");
-    assertEq(pk.stagedKeys(promoted, VAULT)[0], newer, "the other tab's generation is untouched");
+    // The promoted generation left the list; the other tab's stayed; the
+    // displaced working key was deposed into the list, not deleted.
+    assertEq(
+      pk.stagedKeys(promoted, VAULT).length,
+      2,
+      "the other tab's generation and the deposed working key"
+    );
+    assert(
+      pk.stagedKeys(promoted, VAULT).includes(newer),
+      "the other tab's generation is untouched"
+    );
+    assert(
+      pk.stagedKeys(promoted, VAULT).includes(held),
+      "the displaced working key survives, deposed"
+    );
     // A decision about a generation that is no longer there promotes
     // nothing (an older tab's decision arriving late).
     const late = pk.promoteStagedKey(both, VAULT, "an-id-no-longer-outstanding");
     assertEq(late, both, "an unknown generation changes nothing");
+  });
+
+  pureTest("a stale promoting unlock deposes the working key without deleting it (delayed interleaving)", () => {
+    // B enrolled and its write landed, but a removal by B's recovery
+    // sheet and a fresh enrollment of C happened before B's unlock was
+    // approved — and C's own open promoted it. The delayed unlock for B
+    // (still inside its decision window) then matches B and promotes it:
+    // C must survive the deposition, because the vault's next real open
+    // carries C's seed and needs C back.
+    const b = pk.newKeyRecord(VAULT, "work", "b-key");
+    const c = pk.newKeyRecord(VAULT, "work", "c-key");
+    const sb = "44".repeat(32);
+    const sc = "55".repeat(32);
+    b.enrolledChallenge = sb;
+    c.enrolledChallenge = sc;
+    // C enrolled while B was held, and C's write landed: C's open
+    // promoted it over B.
+    const cPromoted = pk.promoteStagedKey(
+      pk.stageKey({ rkid: "k1", keys: { [VAULT]: b } }, VAULT, c),
+      VAULT,
+      c.id
+    );
+    assertEq(pk.heldKeyOf(cPromoted, VAULT), c, "C is the working key");
+    assert(
+      pk.stagedKeys(cPromoted, VAULT).includes(b),
+      "B waits, deposed, still carrying its challenge"
+    );
+    // The delayed unlock for B is approved: it matches B, answers with
+    // it, and promotes it — deposing C, not deleting it.
+    const forB = pk.keyDecision(
+      cPromoted,
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: sb }
+    );
+    assertEq(forB.key, b, "the delayed unlock is answered with B");
+    assertEq(forB.promote, true, "and promotes it");
+    const bPromoted = pk.promoteStagedKey(cPromoted, VAULT, b.id);
+    assertEq(pk.heldKeyOf(bPromoted, VAULT), b, "B is held again");
+    assert(
+      pk.stagedKeys(bPromoted, VAULT).includes(c),
+      "C survives the deposition — its only stored copy is intact"
+    );
+    // The vault's next real open carries C's seed: C answers and is
+    // promoted back.
+    const forC = pk.keyDecision(
+      bPromoted,
+      { vault_id: VAULT, operation: { kind: "unlock" }, challenge: sc }
+    );
+    assertEq(forC.key, c, "the working key answers the vault that needs it");
+    assertEq(forC.promote, true, "and is promoted back");
   });
 
   pureTest("an unlock answered by the held key removes nothing", () => {

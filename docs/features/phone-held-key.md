@@ -196,14 +196,17 @@ approve what is perceptibly one action, twice. The recorded decision:
   promotes it while the vault holds no key (that write is the only one
   that can have landed); with a key already held, the generation waits
   for the first unlock whose challenge is its own enrollment challenge —
-  that seed only exists on the file its write left — and nothing else
-  ever removes one. A losing enrollment (a concurrent write won; the CLI
-  refused to save over a replaced file), a displaced one (another tab's
-  enrollment staged in between), and a stale unlock approved after a
-  removal and re-enrollment all leave the working key and the
-  replacement standing; a generation whose write never landed is inert
-  (its seed is on no file, so no request matches it) —
-  `page/js/approve.js`, `page/js/phonekey.js`.
+  that seed only exists on the file its write left — and nothing is ever
+  deleted: a promotion deposes the working key to outstanding (a
+  promoting request can be stale, and the deposed key is what the
+  vault's next real open may need), and nothing else removes a
+  generation at all. A losing enrollment (a concurrent write won; the
+  CLI refused to save over a replaced file), a displaced one (another
+  tab's enrollment staged in between), a stale unlock approved after a
+  removal and re-enrollment, and a stale promoting unlock deposing a
+  newer working key all leave every key standing; a generation whose
+  write never landed is inert (its seed is on no file, so no request
+  matches it) — `page/js/approve.js`, `page/js/phonekey.js`.
 - **The security note, accepted**: the single answer's lifetime is
   "valid until the next save" — identical to a normal open approval's
   answer, which the session agent holds and `unlock --session` extends
