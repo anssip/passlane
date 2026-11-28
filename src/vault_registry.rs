@@ -84,14 +84,43 @@ impl PhoneKeyConfig {
     /// re-run that consumes an approval given to the first) asks the
     /// holder under the same id the first one did — and a renamed vault
     /// keeps it, since the path does not move. 32 hex characters.
+    ///
+    /// The path is spelled as [`identity_path`] does it — the directory
+    /// resolved to its canonical form, the spoken file name kept — so
+    /// spellings that share a location (`./vault.kdbx`, a symlinked
+    /// directory) derive the one id on every machine, while an
+    /// enrollment spoken through a file symlink stays keyed under the
+    /// spoken path (the atomic save replaces that name's entry rather
+    /// than following it, so the spoken path is what the vault becomes).
+    /// A path that does not resolve is hashed as given.
     pub fn assigned_vault_uid(holder_kid: &str, path: &str) -> String {
         use sha2::{Digest, Sha256};
+        let id_path = identity_path(path);
         let mut hasher = Sha256::new();
         hasher.update(b"passlane phone-held-key vault uid v1");
         hasher.update(holder_kid.as_bytes());
         hasher.update(b"\0");
-        hasher.update(path.as_bytes());
+        hasher.update(id_path.as_bytes());
         passlane_approval::encoding::hex_encode(&hasher.finalize()[..16])
+    }
+}
+
+/// The path as a vault's holder-side identity spells it: the parent
+/// directory in its canonical form (`.`/`..` and symlinked directories
+/// resolved — the directory is what spellings of one location share),
+/// joined with the spoken file name. The file's own symlink is
+/// deliberately not resolved: the atomic save replaces the file name's
+/// entry instead of following it, so after an enrollment through an
+/// alias the spoken path *is* the vault, and the identity must say the
+/// path the save wrote. A path whose parent does not resolve is
+/// spelled as given.
+fn identity_path(path: &str) -> String {
+    let spoken = Path::new(path);
+    match (spoken.parent(), spoken.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .map(|p| p.join(name).to_string_lossy().to_string())
+            .unwrap_or_else(|_| path.to_string()),
+        _ => path.to_string(),
     }
 }
 

@@ -1,12 +1,14 @@
-# The phone-held key (`passlane hwkey add --phone`)
+# The phone-held key
 
 The vault's challenge-response secret lives on another device — the
 iPhone, paired over the pairing QR (or the [approval
 page](../../page/README.md), pinned with `approvals enroll`) — and this
-computer only ever sees 20-byte answers. It is the same HMAC-SHA1
-challenge-response KeePass uses for YubiKeys, so the vault stays
-readable by a physical key programmed with the same secret, and the
-recovery sheet works everywhere KeePass works.
+computer only ever sees 20-byte answers. It is the **default second
+factor at vault setup**: `passlane init` and `passlane vault add` offer
+it first (passlane#85), enrolling inline during setup. It is the same
+HMAC-SHA1 challenge-response KeePass uses for YubiKeys, so the vault
+stays readable by a physical key programmed with the same secret, and
+the recovery sheet works everywhere KeePass works.
 
 ```
 $ passlane hwkey add --phone
@@ -115,10 +117,16 @@ still works once an agent is running.
 4. The registry records only *which holder* to ask —
    `phone_key: { holder_kid, vault_uid, enrolled_at }` — never anything
    secret. `vault_uid` is the vault's holder-side identity: derived
-   from the holder and the vault's path, so a resumed enrollment asks
-   under the same id the first run did, and `passlane vault rename`
-   (which changes the name) does not orphan the holder's key — requests
-   carry the uid, and the name only ever for display.
+   from the holder and the vault's path — the directory resolved to
+   its canonical form, the spoken file name kept (the atomic save
+   replaces a file's name-entry rather than following it, so an
+   enrollment spoken through an alias makes the spoken path the vault)
+   — one derivation, used by enrollment and registration alike, so
+   `./`-segments and symlinked directories spelling the same location
+   derive the same id. A resumed enrollment asks under the same id the
+   first run did, and `passlane vault rename` (which changes the name)
+   does not orphan the holder's key — requests carry the uid, and the
+   name only ever for display.
 
 If anything fails along the way (a refusal, an abandoned sheet, a
 registry that cannot be written), the re-key is rolled back and the
@@ -126,6 +134,10 @@ vault is exactly as it was. One failure is exempt from the rollback: a
 vault file that a sync client replaced mid-enrollment is left exactly
 as the sync client wrote it — the rollback's save would clobber it with
 our older in-memory copy — and the enrollment simply did not happen.
+The same protection runs before the re-key: a file that a sync client
+replaced while the key-creation approval was being waited for is never
+saved over (the seed no longer matching the challenge aborts the
+enrollment), so what landed at the path survives.
 
 ## Recovery
 
@@ -141,6 +153,55 @@ our older in-memory copy — and the enrollment simply did not happen.
   (`passlane approvals pair`; the approval page's path is `passlane
   approvals enroll`) and enroll the key again
   (`passlane hwkey add --phone`).
+
+## At vault setup (passlane#85)
+
+`passlane init` and `passlane vault add` offer the phone-held key as the
+**default** second factor when creating a vault — phone first, the
+hardware key as the alternative, none still available:
+
+```
+? Protect the vault with a second factor?
+> Phone (approve on your phone)      ← the lead choice
+  Hardware key (e.g. a YubiKey)
+  No second factor
+```
+
+Choosing the phone pairs it inline (the SPEC §5 ceremony, when no
+approver is pinned yet) and runs the enrollment ceremony — the recovery
+sheet and its scan-back, then the two approvals — **before the vault is
+registered**: the file is written password-only, the re-key rides the
+ceremony's save approval (this machine never sees the secret), and the
+registry entry is recorded together with the factor only once the vault
+opens with the holder's answer. A ceremony that is refused or expires
+registers nothing; the file it had created — an empty, password-only
+vault — is left in place, never deleted (whether the path still holds
+that untouched creation cannot be proven race-free, and deleting
+anything but our own empty vault is the worse failure). A registry
+write that fails rolls the re-key back — the same failure semantics a
+hardware key gets at creation. The setup ends by saying what the factor
+means: every open and save of the vault asks the phone, and the
+recovery sheet is the only way in without it.
+
+Registering an **existing** phone-protected vault (created on another
+machine) asks which second factor it requires, and `Phone-held key`
+records the factor: the pinned holder is asked for the approval the
+vault's own challenge needs, and only a vault that opens with the
+password and that approval is registered — so unlocks route through
+the approval flow instead of failing with a misleading wrong-password
+error. The holder-side vault id is derived from the holder and the
+vault's path — the directory resolved, the spoken file name kept — so
+equivalent spellings (`./vault.kdbx`, a symlinked directory) derive the
+same id; the same phone, a different path, is an honest refusal. With
+nothing
+pinned here, the error explains that the phone answers only the CLI it
+was paired with: register the vault on the machine where it was
+enrolled, bring that machine's approval state over (`approval_peers.json`
+**and** `approval_identity.json` — the latter is this CLI's private
+keys, so move it securely and never over an existing identity), or
+strip the factor there with the recovery sheet and enroll a key here
+afresh. Pairing fresh would be a new identity that holds no key for
+this vault.
 
 ## Limits, honestly
 
