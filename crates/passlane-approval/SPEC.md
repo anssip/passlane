@@ -286,20 +286,20 @@ vault's challenge is unchanged (it rotates on save).
 
 Three operations carry a challenge and are answered with a response:
 
-| `operation`  | Challenge            | When                                   |
-|--------------|----------------------|----------------------------------------|
-| `unlock`     | the file's KDF seed  | every vault open                       |
-| `save`       | the new KDF seed     | every save: the seed rotates each time |
-| `enroll_key` | a fresh random value | enrollment only: create the key        |
+| `operation`  | Challenge                                   | When                                   |
+|--------------|---------------------------------------------|----------------------------------------|
+| `unlock`     | the file's KDF seed                         | every vault open                       |
+| `save`       | the new KDF seed                            | every save: the seed rotates each time |
+| `enroll_key` | the KDF seed the enrollment's write uses    | enrollment only: create the key        |
 
-**Enrollment** is those rounds in a fixed order:
+**Enrollment** is a single round (passlane#89): the re-key write itself
+issues the create-key request, so the one approval's answer is also the
+response that write encrypts the vault with:
 
 ```text
-enroll: approval_request{ EnrollKey, challenge }
+re-key: approval_request{ EnrollKey, challenge = the seed this write uses }
       [create the secret, show the recovery sheet, scan it back]
       <─ approval_response{ response = HMAC(secret, challenge) }
-re-key: approval_request{ Save, challenge = new seed }
-      <─ approval_response{ response = HMAC(secret, new seed) }
 save with the response, then open the saved file: that open proves the enrollment
 ```
 
@@ -308,9 +308,12 @@ creates the secret, shows the recovery sheet, and must not answer before the
 sheet has been scanned back from an external copy. The CLI treats the answer as
 the scan-back confirmation: it does not re-key the vault, or record the factor,
 until the answer arrives, so an abandoned scan-back leaves the vault unchanged.
-The `enroll_key` challenge is a proof-of-possession value the CLI cannot check
-itself (it never learns the secret); the re-key and the open that follows are
-what prove the holder's key is the one the vault now needs.
+The `enroll_key` challenge is the seed the re-key write itself generated — the
+CLI cannot pick it (the save generates it internally) and cannot check the
+answer itself (it never learns the secret); the open that follows the write is
+what proves the holder's key is the one the vault now needs. One approval
+suffices because the challenge the holder answers and the seed the vault is
+written with are the same bytes.
 
 A holder keys its secrets by `vault_id`. It denies `unlock` and `save` requests
 for a vault it holds no key for — answering one would only produce a wrong key.

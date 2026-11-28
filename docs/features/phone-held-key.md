@@ -25,10 +25,10 @@ code? y
 Asking 'anssi-iphone' to create the key for vault 'work'. On that device:
 print or save the recovery sheet it shows, then scan or type the secret
 back from that copy — the key is not enrolled until you do.
-This enrollment needs 2 approvals from that device: create the key, then
-save the vault with it. Each approval answers its own fresh request —
-paste only the response the terminal is waiting for; a response from an
-earlier request is refused.
+This enrollment needs one approval from that device: create the key on it
+(print or save the recovery sheet, then scan it back) — answering that
+request also re-keys the vault with the key. Paste only the response the
+terminal is waiting for; a response from an earlier request is refused.
 Approval needed to creating a phone-held key for vault 'work' (request 4f2a…):
 https://approve.northernpeaks.dev/approve.html#UExBUA…  ← link (stdout)
 █████▀▀█▀ …                                           ← QR (stderr)
@@ -39,16 +39,19 @@ the key is created, and the recovery sheet is shown. **The sheet is
 printed or written down**, and its secret typed back from that copy —
 the page hides the sheet before asking, because a copy on the same
 screen proves nothing. Only then is the request answered. Back at the
-computer (or from anywhere — see below), the answer re-keys the vault:
+computer, that one answer re-keys the vault in the same breath — the
+request's challenge is the very seed the re-key write uses, so there is
+no second approval — and the command that asked completes:
 
 ```
-$ passlane approve --response @response.b64
-Approved: enrolling a phone-held key for vault 'work' (request 4f2a…).
-Re-run 'passlane hwkey add --phone' to continue.
 $ passlane hwkey add --phone
-… (the re-key asks for one more approval, then)
+… (one approval, then)
 Phone-held key enrolled for vault 'work'.
 ```
+
+Approved from anywhere else, the answer reaches the waiting command
+through the session agent (`passlane approve --response` deposits it)
+and the enrollment completes on that same single approval.
 
 From then on, every **open** and every **save** needs the phone's
 approval: the challenge is the vault's KDF seed, which sits in the kdbx
@@ -77,11 +80,11 @@ needs it:
   even on a rejection) versus which one the prompt waited for, with the
   re-run guidance. There is no re-prompt; the recovery for a dead blob
   is a fresh request, and that comes from re-running the command.
-  Multi-approval ceremonies are announced up front (an enrollment is
-  "2 approvals: create the key, then save the vault"), and the approval
-  page labels each response with the request it answers and expires it
-  visually once that request lapses, so the current response is always
-  identifiable on both ends.
+  Ceremonies announce their approval count up front (an enrollment is
+  "one approval: create the key — answering it re-keys the vault"), and
+  the approval page labels each response with the request it answers and
+  expires it visually once that request lapses, so the current response
+  is always identifiable on both ends.
 - **Anywhere else** (`passlane approve --response` from another shell,
   an agent relaying over chat): the answer is held **in memory by the
   session agent**, keyed by the exact challenge it answers — the seed
@@ -111,9 +114,11 @@ still works once an agent is running.
    typed back from a copy — the page hides the sheet first. The secret
    exists as raw bytes exactly once, for the sheet; afterwards only as
    a non-extractable HMAC key.
-3. The CLI re-keys the vault: the save asks the holder for the answer
-   to the new seed, then opens the saved file with that one answer to
-   prove the enrollment before recording the factor.
+3. The CLI re-keys the vault **inside that same approval** (passlane#89):
+   the request's challenge is the seed the re-key write itself generates
+   and encrypts the vault with, so the holder's one answer is also the
+   write's challenge response — then the CLI opens the saved file with
+   that one answer to prove the enrollment before recording the factor.
 4. The registry records only *which holder* to ask —
    `phone_key: { holder_kid, vault_uid, enrolled_at }` — never anything
    secret. `vault_uid` is the vault's holder-side identity: derived
@@ -123,10 +128,11 @@ still works once an agent is running.
    enrollment spoken through an alias makes the spoken path the vault)
    — one derivation, used by enrollment and registration alike, so
    `./`-segments and symlinked directories spelling the same location
-   derive the same id. A resumed enrollment asks under the same id the
-   first run did, and `passlane vault rename` (which changes the name)
-   does not orphan the holder's key — requests carry the uid, and the
-   name only ever for display.
+   derive the same id. An enrollment asked again after a refusal or
+   expiry asks under the same id the first run did, and
+   `passlane vault rename` (which changes the name) does not orphan
+   the holder's key — requests carry the uid, and the name only ever
+   for display.
 
 If anything fails along the way (a refusal, an abandoned sheet, a
 registry that cannot be written), the re-key is rolled back and the
@@ -134,10 +140,62 @@ vault is exactly as it was. One failure is exempt from the rollback: a
 vault file that a sync client replaced mid-enrollment is left exactly
 as the sync client wrote it — the rollback's save would clobber it with
 our older in-memory copy — and the enrollment simply did not happen.
-The same protection runs before the re-key: a file that a sync client
+The same protection runs at the write itself: a file that a sync client
 replaced while the key-creation approval was being waited for is never
-saved over (the seed no longer matching the challenge aborts the
-enrollment), so what landed at the path survives.
+saved over (the write is refused while the answer is still only in
+memory, before any byte lands), so what landed at the path survives.
+
+## Why one approval (passlane#89)
+
+Enrollment once needed **two approvals** — create the key, then save the
+vault with it — because saves rotate the vault's KDF seed, answers are
+seed-bound, and the CLI never holds the secret: the write that protects
+the vault needed its own fresh answer for the new seed. The live desk
+verification of the whole ceremony showed the UX cost was real: the
+second approval is where the flow most often stalls (paste
+contamination, empty-prompt cancellations), and it asks the user to
+approve what is perceptibly one action, twice. The recorded decision:
+
+- **Can the CLI choose the seed a challenge-response write uses?** No.
+  keepass-ng generates the KDF seed *inside* the save (`dump_kdbx4` →
+  `KdfConfig::get_kdf_and_seed()`, both crate-private, filled from the
+  OS RNG) and derives the whole file's crypto from it; there is no
+  public API that accepts a caller-chosen seed, so
+  `new_with_challenge_factor` / `update_challenge_factor` cannot take
+  one, and a passlane-core extension cannot reach the seed without
+  re-implementing the entire KDBX4 dump. A pre-picked seed would need
+  an upstream keepass-ng change and release.
+- **The design that reached the goal anyway**: mint the `enroll_key`
+  request *inside the re-key write*. The save generates its fresh seed
+  and challenges the CLI's responder with it — that challenge is issued
+  as the single create-key approval, so the request carries the
+  challenge the vault is *written with*, literally, and the holder's
+  answer is that write's challenge response. One approval, no upstream
+  change, no new core API.
+- **Zero app-side changes, confirmed**: the request shape is unchanged
+  (`EnrollKey`, a 32-byte challenge, the vault's holder-side id), and
+  both the iOS app (`approvalAnswerChallenge`) and the approval page
+  answer whatever challenge the request carries — neither inspects what
+  the challenge *is*.
+- **The security note, accepted**: the single answer's lifetime is
+  "valid until the next save" — identical to a normal open approval's
+  answer, which the session agent holds and `unlock --session` extends
+  for minutes. The two-approval design's extra property (the
+  enrollment answer, to the pre-rekey seed, never opened the re-keyed
+  vault) is lost; nothing is worse than the steady state of any
+  approval — the answer is one more live unlock factor for a vault
+  whose every open already requires an approval, it dies at the first
+  save, and it transited the same channels (paste, agent memory) the
+  old save approval's answer did. No mitigation warranted.
+- **The trade-off**: the enrollment request is no longer mintable
+  before the save with a stable challenge, so an enrollment without a
+  terminal cannot exit and be re-run to consume an approval given
+  elsewhere. It now waits in-process for the session agent — exactly
+  like a non-interactive save, which has always worked this way — and
+  without an agent it refuses up front with guidance. The old resume
+  needed an agent to hold the answer anyway, so the practical outcomes
+  match: with an agent, one run and one approval; without one, an
+  interactive terminal.
 
 ## Recovery
 
@@ -169,9 +227,10 @@ hardware key as the alternative, none still available:
 
 Choosing the phone pairs it inline (the SPEC §5 ceremony, when no
 approver is pinned yet) and runs the enrollment ceremony — the recovery
-sheet and its scan-back, then the two approvals — **before the vault is
-registered**: the file is written password-only, the re-key rides the
-ceremony's save approval (this machine never sees the secret), and the
+sheet and its scan-back, then the one approval whose answer re-keys the
+vault — **before the vault is
+registered**: the file is written password-only, the re-key rides that
+single create-key approval (this machine never sees the secret), and the
 registry entry is recorded together with the factor only once the vault
 opens with the holder's answer. A ceremony that is refused or expires
 registers nothing; the file it had created — an empty, password-only
@@ -207,10 +266,12 @@ this vault.
 
 - Every open needs a human approval. That is the point; use
   `unlock --session` when a task needs many commands.
-- Saving without a terminal blocks waiting for the approval (the new
-  seed only exists during the save) — with the session agent it
-  completes as soon as the owner approves; without it, the command
-  refuses up front with guidance.
+- Saving — or enrolling a phone-held key — without a terminal blocks
+  waiting for the approval (the seed each needs only exists during its
+  write) — with the session agent it completes as soon as the owner
+  approves; without it, the command refuses up front with guidance.
+  An enrollment, unlike an open, cannot exit and be re-run to consume
+  an approval: its request is minted inside the write (passlane#89).
 - Enrollment while a hardware key is enrolled (or the reverse) is
   refused: one challenge-response factor per vault, like the kdbx
   format.

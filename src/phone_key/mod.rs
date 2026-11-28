@@ -18,6 +18,10 @@
 //! save:  new seed ───▶ PhoneResponder ── Save{seed} ──▶ approve
 //!                      ◀──────── 20-byte answer ────────
 //!        ◀── answer
+//! enroll (one approval, passlane#89): the re-key save's own fresh seed
+//! goes out as the EnrollKey request — create the key, scan the recovery
+//! sheet back — and the answer that returns is the challenge response
+//! that same write uses. No second request exists.
 //! ```
 //!
 //! The answer is a vault unlock factor. It lives in zeroized memory and is
@@ -204,8 +208,28 @@ pub(crate) fn open_key(
     ))
 }
 
+/// The challenge-response key for the enrollment's re-key of a vault that
+/// is already open (passlane#89): the one challenge keepass-ng issues —
+/// the save's fresh seed, generated inside the write — goes out as the
+/// `EnrollKey` request, so the holder's single approval (create the key,
+/// show the recovery sheet, scan it back) answers exactly the seed the
+/// vault is written with, and its answer is that write's challenge
+/// response. The CLI never picks the seed and never learns the secret;
+/// nothing else is asked.
+pub(crate) fn enrolling_key(
+    vault_id: &str,
+    vault_name: &str,
+    source: Arc<dyn ResponseSource>,
+) -> ChallengeFactor {
+    responder_key(vault_id, vault_name, source, Opening::Enrolling)
+}
+
 /// The challenge-response key for a vault that is already open and is
-/// about to be re-keyed (enrollment): every challenge is a new seed.
+/// re-keyed without the enrollment ceremony — every challenge is a save's
+/// fresh seed, asked for as a `Save` request. Production re-keys are the
+/// enrollment's (see [`enrolling_key`]); tests use this one to stand up a
+/// phone-protected vault directly.
+#[cfg(test)]
 pub(crate) fn save_only_key(
     vault_id: &str,
     vault_name: &str,
@@ -322,10 +346,24 @@ pub(crate) fn fixed_key(config: &VaultConfig, fixed: FixedAnswer) -> ChallengeFa
     )
 }
 
-/// Whether the vault's first challenge should be a known seed.
+/// What each challenge the responder sees is for: the vault's first
+/// challenge decides it, as keepass-ng challenges once to open and once
+/// per save.
 enum Opening {
+    /// The vault is closed: the first challenge must be this seed — the
+    /// one read before the file was opened — and is an `Unlock`; every
+    /// later one is a save's fresh seed.
     ExpectSeed([u8; CHALLENGE_LEN]),
+    /// The vault is already open: every challenge is a save's fresh seed.
+    /// Only tests construct this (see `save_only_key`): production
+    /// re-keys are enrollments.
+    #[cfg(test)]
     AlreadyOpen,
+    /// The enrollment's re-key (passlane#89): the vault is already open,
+    /// and its one save's fresh seed is the `EnrollKey` request — the
+    /// answer that returns is the challenge response the vault is
+    /// written with.
+    Enrolling,
 }
 
 fn responder_key(
@@ -368,9 +406,13 @@ impl PhoneResponder {
 
         // keepass-ng challenges the key once to open, then once per save.
         // The opening challenge is the seed read before the file was
-        // opened; anything else is a save's fresh seed.
-        let opening = match &self.opening {
-            Opening::AlreadyOpen => false,
+        // opened; anything else is a save's fresh seed — except an
+        // enrollment's re-key, whose one challenge is the create-key
+        // approval itself (passlane#89).
+        let (opening, operation) = match &self.opening {
+            #[cfg(test)]
+            Opening::AlreadyOpen => (false, Operation::Save),
+            Opening::Enrolling => (false, Operation::EnrollKey),
             Opening::ExpectSeed(expected) => {
                 if !self.opened.swap(true, Ordering::SeqCst) {
                     if *expected != challenge {
@@ -381,9 +423,9 @@ impl PhoneResponder {
                                 .into(),
                         ));
                     }
-                    true
+                    (true, Operation::Unlock)
                 } else {
-                    false
+                    (false, Operation::Save)
                 }
             }
         };
@@ -391,11 +433,7 @@ impl PhoneResponder {
         let request = PhoneRequest {
             vault_id: self.vault_id.clone(),
             vault_name: self.vault_name.clone(),
-            operation: if opening {
-                Operation::Unlock
-            } else {
-                Operation::Save
-            },
+            operation,
             challenge,
         };
         let answer = self
@@ -452,11 +490,6 @@ pub(crate) mod tests {
 
         pub(crate) fn refuse(&self, error: ResponseError) {
             *self.refusal.lock().unwrap() = Some(error);
-        }
-
-        /// Answer normally again after [`Self::refuse`].
-        pub(crate) fn allow(&self) {
-            *self.refusal.lock().unwrap() = None;
         }
 
         pub(crate) fn asked(&self) -> Vec<PhoneRequest> {

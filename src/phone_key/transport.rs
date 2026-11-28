@@ -10,10 +10,12 @@
 //!   for an agent to relay) and the command exits with guidance. The owner
 //!   approves; `passlane approve --response` hands the answer to the session
 //!   agent; re-running the command finds it there.
-//! - **Saving without a terminal** — the new seed only exists inside the
-//!   save, so the command cannot exit and resume. It prints the link and
-//!   waits for `passlane approve --response` to deposit the answer with the
-//!   session agent, until the request expires.
+//! - **Saving, or enrolling a phone-held key, without a terminal** — the
+//!   seed each needs only exists inside its write (the enrollment's one
+//!   approval is minted there, passlane#89), so the command cannot exit
+//!   and resume. It prints the link and waits for `passlane approve
+//!   --response` to deposit the answer with the session agent, until the
+//!   request expires.
 //!
 //! In every case the answer exists only in memory: here, or in the agent.
 
@@ -344,8 +346,12 @@ impl ResponseSource for LinkTransport {
         } else {
             match request.operation {
                 // A save cannot exit and resume: the seed it needs only
-                // exists inside the save.
-                Operation::Save => self.answered_from_elsewhere(request, &emitted),
+                // exists inside the save — and the enrollment's re-key
+                // write is the same kind of step (its one approval is
+                // minted there, passlane#89).
+                Operation::Save | Operation::EnrollKey => {
+                    self.answered_from_elsewhere(request, &emitted)
+                }
                 _ => Err(ResponseError::Unavailable(
                     self.relay_guidance(request, &emitted),
                 )),
@@ -374,7 +380,9 @@ impl LinkTransport {
     /// - **Unlock approvals only**: the answer that opened the vault
     ///   serves the next command too (the seed stands until a save). A
     ///   save's answer belongs to the save that asked for it, and an
-    ///   enrollment's proves the holder, not a vault file.
+    ///   enrollment's approval completes the enrollment — the vault it
+    ///   re-keyed asks for itself on the next command, and nothing
+    ///   about the ceremony outlives the ceremony.
     /// - **Only when holding could work**: an agent is running, or one
     ///   would be auto-started on acceptance. Nothing is asked when
     ///   neither holds.
@@ -556,13 +564,23 @@ impl LinkTransport {
         emitted: &EmittedRequest,
     ) -> Result<Answer, ResponseError> {
         if !self.store.is_running() {
+            // What cannot exit and be re-run, and why: the seed the
+            // request answers only exists during this command's own
+            // write, so an approval given to it dies with it.
+            let (what, when) = match request.operation {
+                Operation::Save => ("Saving", "during the save"),
+                // EnrollKey is the only other operation that gets here.
+                _ => ("Enrolling", "during the re-key write"),
+            };
             return Err(ResponseError::Unavailable(format!(
-                "{} Saving needs a response to a seed that only exists during the save, so \
-                 this command cannot exit and be re-run: start 'passlane-agent' (see \
+                "{} {} needs a response to a seed that only exists {}, so this command \
+                 cannot exit and be re-run: start 'passlane-agent' (see \
                  docs/features/session-agent.md) so 'passlane approve --response' can hand the \
                  answer over, then run the command again — or run it in an interactive \
                  terminal.",
-                self.relay_guidance(request, emitted)
+                self.relay_guidance(request, emitted),
+                what,
+                when
             )));
         }
         // Wait as long as an answer can still be redeemed: the approver
@@ -614,11 +632,19 @@ impl LinkTransport {
             Operation::EnrollKey => "enroll the phone-held key for",
             Operation::Reveal { .. } => "proceed with",
         };
+        // A request minted inside this command's own write cannot be
+        // answered by a re-run — the next run mints a fresh challenge —
+        // so only an open (or reveal) tells the owner to re-run; the
+        // write-shaped ones point at the agent instead (the caller
+        // prefixes the same message with why).
+        let resume = match request.operation {
+            Operation::Save | Operation::EnrollKey => "",
+            _ => " and re-run this command",
+        };
         let mut text = format!(
             "Vault '{}' needs its phone-held key to {verb} it (request {}…). The approval \
              request has been emitted: scan the QR code or relay the link to the holder, \
-             approve it there, then run 'passlane approve --response <blob-from-the-holder>' \
-             and re-run this command.",
+             approve it there, then run 'passlane approve --response <blob-from-the-holder>'{resume}.",
             request.vault_name,
             short(&emitted.rid)
         );
@@ -1376,6 +1402,58 @@ pub(crate) mod tests {
             rig.pending()[0].state,
             RequestState::Granted { once: true, .. }
         ));
+    }
+
+    #[test]
+    fn non_interactive_enrollment_waits_for_its_one_approval_from_elsewhere() {
+        // passlane#89: the enrollment's single approval is minted inside
+        // the re-key write, so without a terminal the command cannot exit
+        // and be re-run — it waits, exactly like a save, for the answer
+        // the owner deposits with the session agent from anywhere.
+        let rig = Rig::new(
+            false,
+            true,
+            reacting(|keys, dir, agent, shown| {
+                let blob = page_answer(keys, shown, Some(ANSWER));
+                approvals::verify_response(dir, &blob, Disposition::Grant, &|handoff| {
+                    assert_eq!(handoff.kind, RequestKind::EnrollKey);
+                    agent.deposit("work", handoff.challenge.unwrap(), ANSWER);
+                    Ok(())
+                })
+                .unwrap();
+            }),
+        );
+        let answer = rig.ask(Operation::EnrollKey).unwrap();
+        assert_eq!(answer.response.as_slice(), ANSWER);
+        assert_eq!(answer.origin, AnswerOrigin::SessionAgent);
+        assert!(rig.terminal().shown()[0].link_on_stdout);
+        assert_eq!(
+            rig.pending()[0].kind, RequestKind::EnrollKey,
+            "the wait was for the create-key approval"
+        );
+    }
+
+    #[test]
+    fn non_interactive_enrollment_without_an_agent_says_why_it_cannot_wait() {
+        // No terminal and no agent: the request is emitted and shown, but
+        // the answer would have nowhere to go — the command refuses to
+        // wait for a timeout and says what it needs instead.
+        let rig = Rig::new(false, false, pasting(|_, _| None));
+        let err = rig.ask(Operation::EnrollKey).unwrap_err();
+        let ResponseError::Unavailable(message) = &err else {
+            panic!("{err:?}")
+        };
+        assert!(
+            message.contains("only exists during the re-key write"),
+            "{message}"
+        );
+        assert!(message.contains("'passlane-agent'"), "{message}");
+        assert!(message.contains("interactive terminal"), "{message}");
+        assert!(
+            !message.contains("re-run this command"),
+            "the enrollment cannot resume; the guidance must not say to re-run: {message}"
+        );
+        assert_eq!(rig.terminal().shown().len(), 1, "the link is still shown");
     }
 
     #[test]

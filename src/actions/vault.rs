@@ -410,11 +410,12 @@ pub fn setup_vault(name_arg: Option<String>) -> Result<String, Error> {
 
         match holder {
             // The phone-held key: the vault is created password-only and
-            // the ceremony re-keys it — pair (above), the create-key
-            // approval with the recovery sheet and its scan-back, then
-            // the save approval — with this machine never seeing the
-            // secret, and the registry entry written only once the vault
-            // opens with the holder's answer.
+            // the ceremony re-keys it — pair (above), then the one
+            // create-key approval (the recovery sheet and its scan-back
+            // gate its answer, and that answer re-keys the vault) — with
+            // this machine never seeing the secret, and the registry
+            // entry written only once the vault opens with the holder's
+            // answer.
             Some(holder) => {
                 let holder_kid = holder.enc_kid().map_err(|e| {
                     Error::new(&format!("the pinned approver's key is unusable: {e}"))
@@ -525,13 +526,14 @@ fn link_transport(
 
 /// Create a vault whose second factor is a phone-held key, in one flow
 /// (passlane#85): the vault file is written password-only, then the
-/// holder creates its key (the create-key approval, gated on the
-/// recovery sheet and its scan-back), the re-key rides the ceremony's
-/// save approval — this machine never sees the secret — and the
-/// registry entry, `record`, is written with the factor only once the
-/// vault opens with the holder's answer. The caller has already paired
-/// (or resolved) the holder and its `holder_kid`; `source` is the
-/// transport its answers arrive through.
+/// holder creates its key in the ceremony's one approval (gated on the
+/// recovery sheet and its scan-back) — and that approval's answer is
+/// the challenge response of the re-key write itself, so nothing else
+/// is asked (passlane#89) — this machine never sees the secret — and
+/// the registry entry, `record`, is written with the factor only once
+/// the vault opens with the holder's answer. The caller has already
+/// paired (or resolved) the holder and its `holder_kid`; `source` is
+/// the transport its answers arrive through.
 ///
 /// Failure semantics follow the hardware-key-at-creation precedent
 /// (`ask_store_hwkey` → `resolve_new_key` → `new_with_challenge_factor`):
@@ -549,9 +551,10 @@ pub(crate) fn create_vault_with_phone_key(
     source: Arc<dyn crate::phone_key::ResponseSource>,
     record: &dyn Fn(Option<PhoneKeyConfig>) -> Result<(), Error>,
 ) -> Result<PhoneKeyConfig, Error> {
-    // The vault lands on disk password-only first: the ceremony's
-    // challenge is the file's KDF seed, so it needs the file, and the
-    // re-key that follows is what protects it.
+    // The vault lands on disk password-only first: the re-key writes
+    // over the vault this command holds open, and the one approval that
+    // protects it is minted inside that write — so the file has to
+    // exist for the ceremony to complete.
     let mut vault = KeepassVault::new(&config.path, password, config.keyfile.as_deref(), None)?;
     match crate::actions::hwkey::enroll_and_record(
         config, password, &mut vault, holder_kid, source, record,
@@ -714,15 +717,16 @@ mod tests {
         )
         .unwrap();
 
-        // The ceremony ran in order: create the key (gated on the
-        // recovery sheet's scan-back), then the re-key's save.
+        // The ceremony ran as one approval: create the key (gated on the
+        // recovery sheet's scan-back), whose answer re-keyed the vault —
+        // no separate save approval (passlane#89).
         assert_eq!(
             phone
                 .asked()
                 .iter()
                 .map(|r| r.operation.clone())
                 .collect::<Vec<_>>(),
-            [Operation::EnrollKey, Operation::Save]
+            [Operation::EnrollKey]
         );
         // The registry entry and the factor landed together, under the
         // derived holder-side id.
