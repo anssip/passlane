@@ -987,6 +987,66 @@ mod tests {
         );
     }
 
+    /// An enrollment spoken through a file symlink: the atomic save
+    /// replaces the symlink with the re-keyed vault, so the identity is
+    /// the spoken path — not the symlink's target, which the save left
+    /// holding the pre-enrollment file.
+    #[test]
+    #[cfg(unix)]
+    fn enrolling_through_a_file_symlink_registers_through_the_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.kdbx");
+        let real_str = real.to_str().unwrap();
+        let alias = dir.path().join("alias.kdbx");
+        let alias_str = alias.to_str().unwrap();
+        let phone = Arc::new(MockPhone::new(&SECRET));
+
+        // An existing vault, spoken to through an alias.
+        KeepassVault::new(real_str, "master-pw", None, None).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let config = VaultConfig {
+            name: "work".to_string(),
+            path: alias_str.to_string(),
+            keyfile: None,
+            hwkey: None,
+            phone_key: None,
+        };
+
+        // `hwkey add --phone`'s flow: open through the alias, enroll.
+        let mut vault = KeepassVault::open("master-pw", alias_str, None, None).unwrap();
+        let enrolled = crate::actions::hwkey::enroll_and_record(
+            &config,
+            "master-pw",
+            &mut vault,
+            KID.to_string(),
+            phone.clone(),
+            &|_| Ok(()),
+        )
+        .unwrap();
+
+        // The save replaced the symlink: the spoken path is the vault
+        // now, and it needs the phone.
+        assert!(
+            !alias.symlink_metadata().unwrap().file_type().is_symlink(),
+            "the re-keyed save replaced the alias"
+        );
+        assert!(KeepassVault::open("master-pw", alias_str, None, None).is_err());
+
+        // Registering through the same spoken path finds the key: the
+        // enrollment's id and the registration's agree.
+        let holder = Arc::new(KeyedByVault {
+            vault_id: enrolled.vault_uid.clone().unwrap(),
+            inner: phone,
+        });
+        let registered =
+            register_phone_protected_vault("work", alias_str, None, "master-pw", KID, holder)
+                .unwrap();
+        assert_eq!(
+            registered.vault_uid, enrolled.vault_uid,
+            "the identity is the spoken path, not the symlink's target"
+        );
+    }
+
     #[test]
     fn the_notice_states_the_every_open_and_save_convention() {
         let notice = phone_key_notice("work", "held by 'anssi-iphone', since 2026-11-28");

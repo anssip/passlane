@@ -117,13 +117,16 @@ still works once an agent is running.
 4. The registry records only *which holder* to ask —
    `phone_key: { holder_kid, vault_uid, enrolled_at }` — never anything
    secret. `vault_uid` is the vault's holder-side identity: derived
-   from the holder and the vault's path (in its canonical form, so
-   `./`-segments and symlinks spelling the same location derive the
-   same id — one derivation, used by enrollment and registration
-   alike), so a resumed enrollment asks under the same id the first
-   run did, and `passlane vault rename` (which changes the name) does
-   not orphan the holder's key — requests carry the uid, and the name
-   only ever for display.
+   from the holder and the vault's path — the directory resolved to
+   its canonical form, the spoken file name kept (the atomic save
+   replaces a file's name-entry rather than following it, so an
+   enrollment spoken through an alias makes the spoken path the vault)
+   — one derivation, used by enrollment and registration alike, so
+   `./`-segments and symlinked directories spelling the same location
+   derive the same id. A resumed enrollment asks under the same id the
+   first run did, and `passlane vault rename` (which changes the name)
+   does not orphan the holder's key — requests carry the uid, and the
+   name only ever for display.
 
 If anything fails along the way (a refusal, an abandoned sheet, a
 registry that cannot be written), the re-key is rolled back and the
@@ -183,10 +186,10 @@ vault's own challenge needs, and only a vault that opens with the
 password and that approval is registered — so unlocks route through
 the approval flow instead of failing with a misleading wrong-password
 error. The holder-side vault id is derived from the holder and the
-vault's path (its canonical form, so equivalent spellings —
-`./vault.kdbx`, a symlinked directory — derive the same id), so the
-phone recognizes the vault when the file sits where it was enrolled;
-the same phone, a different path, is an honest refusal. With nothing
+vault's path — the directory resolved, the spoken file name kept — so
+equivalent spellings (`./vault.kdbx`, a symlinked directory) derive the
+same id; the same phone, a different path, is an honest refusal. With
+nothing
 pinned here, the error explains that the phone answers only the CLI it
 was paired with: register the vault on the machine where it was
 enrolled, bring that machine's approval state over (`approval_peers.json`
