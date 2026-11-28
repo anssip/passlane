@@ -490,10 +490,12 @@ async function main() {
    * Enrollment's gate: create the key, show the recovery sheet, and only
    * prepare the answer once the sheet's secret has been typed back from
    * a copy. The key is *staged* beside any held one — an aborted
-   * ceremony must not destroy a working factor; the enrollment's own
-   * save (answered with the staged key) promotes it. Returns the answer
-   * hex, or null when the ceremony stopped itself (the caller stops
-   * with it: nothing was answered).
+   * ceremony must not destroy a working factor — and the caller
+   * promotes it when this decision is sealed (passlane#89: the
+   * enrollment's own answer re-keys the vault, so it is the enrollment's
+   * last step). Returns the answer hex with the key record it staged,
+   * or null when the ceremony stopped itself (the caller stops with it:
+   * nothing was answered).
    */
   const runEnrollment = async () => {
     if (heldKey(record, body.vault_id)) {
@@ -543,7 +545,10 @@ async function main() {
     // disk now: another tab's enrollment may have completed meanwhile,
     // and its key must survive this one's.
     await mutateApprover(record.rkid, (current) => stageKey(current, body.vault_id, keyRecord));
-    return toHex(await computeResponse(hmacKey, challengeBytes(body)));
+    return {
+      answerHex: toHex(await computeResponse(hmacKey, challengeBytes(body))),
+      keyRecord,
+    };
   };
 
   const decide = async (decision, reason) => {
@@ -569,12 +574,24 @@ async function main() {
       $("deny").disabled = true;
       if (decision === "allow" && body.operation.kind === "enroll_key") {
         $("status").textContent = "Waiting for the recovery sheet to be confirmed…";
-        answerHex = await runEnrollment();
-        if (answerHex == null) {
+        const enrolled = await runEnrollment();
+        if (enrolled == null) {
           // The ceremony stopped itself and re-enabled the buttons;
           // nothing was answered, so nothing leaves this page.
           return;
         }
+        answerHex = enrolled.answerHex;
+        // The enrollment's own answer re-keyed the vault (passlane#89:
+        // the request's challenge is the seed that write uses, and no
+        // save approval follows), so this decision completes the
+        // enrollment: the staged key becomes the held one once the
+        // response is sealed — the same transition a save used to make.
+        pendingTransition = {
+          key: enrolled.keyRecord,
+          promote: true,
+          dropStaged: false,
+          stagedId: enrolled.keyRecord.id,
+        };
       } else if (decision === "allow" && phoneKeyRequest) {
         const which = keyDecision(record, body);
         if (which) {

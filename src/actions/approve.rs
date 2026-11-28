@@ -168,8 +168,12 @@ impl Action for ApproveAction {
                 let next = match verified.kind {
                     // The command that is saving is still running, waiting.
                     RequestKind::Save => "The command that is saving continues now.",
+                    // The command that is enrolling is running and waiting
+                    // too (passlane#89: its single approval is minted
+                    // inside the re-key write, so it cannot exit and be
+                    // re-run — the deposit continues it).
+                    RequestKind::EnrollKey => "The command that is enrolling continues now.",
                     // Commands that could not wait have exited: re-run them.
-                    RequestKind::EnrollKey => "Re-run 'passlane hwkey add --phone' to continue.",
                     _ => "Re-run the command to proceed; the answer is used once.",
                 };
                 Ok(format!(

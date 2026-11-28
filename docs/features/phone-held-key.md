@@ -172,11 +172,21 @@ approve what is perceptibly one action, twice. The recorded decision:
   challenge the vault is *written with*, literally, and the holder's
   answer is that write's challenge response. One approval, no upstream
   change, no new core API.
-- **Zero app-side changes, confirmed**: the request shape is unchanged
-  (`EnrollKey`, a 32-byte challenge, the vault's holder-side id), and
-  both the iOS app (`approvalAnswerChallenge`) and the approval page
-  answer whatever challenge the request carries — neither inspects what
-  the challenge *is*.
+- **App-side changes: none for the iOS app, one for this repo's approval
+  page.** The request shape is unchanged (`EnrollKey`, a 32-byte
+  challenge, the vault's holder-side id), and both the iOS app
+  (`approvalAnswerChallenge`) and the approval page answer whatever
+  challenge the request carries — neither inspects what the challenge
+  *is*. The iOS app's phone-key service also needed nothing else: it
+  persists the key when it answers the `enroll_key` request, and that
+  answer is now also the re-key, which is exactly when the key becomes
+  real. The Phase 0 **approval page** (in this repo, deployed with the
+  CLI) had one lifecycle rule to move: it staged the new key at the
+  enrollment and promoted it only when a *save* request arrived — the
+  old second approval, which no longer exists. The page now promotes
+  the staged key when the enrollment's own decision is sealed, so the
+  vault's first unlock is answerable (`page/js/approve.js`,
+  `page/js/phonekey.js`).
 - **The security note, accepted**: the single answer's lifetime is
   "valid until the next save" — identical to a normal open approval's
   answer, which the session agent holds and `unlock --session` extends

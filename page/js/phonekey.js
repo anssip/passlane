@@ -178,11 +178,13 @@ export function newKeyRecord(vaultId, vaultName, hmacKey, now = Date.now()) {
 //
 // An enrollment creates a key and must be able to answer with it from the
 // moment its sheet is confirmed — but the vault keeps opening with the old
-// key until the enrollment completes (its save). So a fresh key is
-// *staged* beside the held one, and the two rules that move it are:
+// key until the enrollment completes. So a fresh key is *staged* beside
+// the held one, and the two rules that move it are:
 //
-//  - the answer to the enrollment's save promotes it (that answer is the
-//    enrollment's last step: after it, the vault needs the new key);
+//  - the enrollment's own answer promotes it (passlane#89: that answer
+//    re-keys the vault — the request's challenge is the seed the write
+//    uses — so it is the enrollment's last step: after it, the vault
+//    needs the new key);
 //  - an unlock answered with the held key drops it (the vault demonstrably
 //    still opens with the old one, so the enrollment never completed).
 //
@@ -247,10 +249,12 @@ export function keyDecision(record, body) {
   const held = heldKeyOf(record, body.vault_id);
   const staged = stagedKey(record, body.vault_id);
   if (body.operation?.kind === "save") {
-    // Only the enrollment saves without an unlock in between — any other
-    // command would have opened first, and that unlock dropped the
-    // staged key — so a save with a staged key present is the
-    // enrollment's own.
+    // A save arriving with a staged key present is an enrollment's own
+    // re-key approval — the pre-passlane#89 CLI's second approval, which
+    // a CLI from before the change still asks for (the current one
+    // re-keys inside the enroll_key approval and asks for no save).
+    // Any other command's save would have opened first, and that unlock
+    // dropped the staged key.
     const key = staged ?? held;
     return key
       ? { key, promote: !!staged, dropStaged: false, stagedId: staged?.id ?? null }

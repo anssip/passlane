@@ -517,6 +517,17 @@ impl World {
             approved.contains("enrolling a phone-held key"),
             "{approved}"
         );
+        // The deposit continues the *waiting* command — the enrollment
+        // never exited, so the guidance must not tell the owner to
+        // re-run it (that would start a fresh enrollment and refuse).
+        assert!(
+            approved.contains("The command that is enrolling continues now"),
+            "{approved}"
+        );
+        assert!(
+            !approved.contains("Re-run"),
+            "no re-run guidance for an enrollment: {approved}"
+        );
 
         // The waiting command takes the deposited answer, re-keys, proves
         // the enrollment, and records the factor.

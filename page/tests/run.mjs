@@ -305,6 +305,10 @@ if (process.argv.includes("--write-fixture")) {
   });
 
   pureTest("the enrollment's save answers with the staged key and promotes it", () => {
+    // The pre-passlane#89 CLI's second approval: a save arriving with a
+    // staged key is the enrollment's own re-key. The current CLI re-keys
+    // inside the enroll_key approval (see the test below), so this path
+    // only serves a CLI from before that change.
     const record = pk.stageKey({ rkid: "k1", keys: { [VAULT]: held } }, VAULT, staged);
     const which = pk.keyDecision(record, save);
     assertEq(which.key, staged, "the staged key answers the save");
@@ -312,6 +316,26 @@ if (process.argv.includes("--write-fixture")) {
     const next = pk.promoteStagedKey(record, VAULT, staged.id);
     assertEq(pk.heldKeyOf(next, VAULT), staged, "the staged key is now held");
     assert(!pk.stagedKey(next, VAULT), "nothing stays staged");
+  });
+
+  pureTest("the enrollment's own answer promotes its key, and the next unlock is answerable (passlane#89)", () => {
+    // One approval: the enroll_key answer IS the re-key (its challenge
+    // is the seed the write uses), so the decision that answered it
+    // promotes the staged key — no save follows to do it — and the
+    // vault's first unlock then finds a held key.
+    const record = pk.stageKey({ rkid: "k1" }, VAULT, staged);
+    assertEq(
+      pk.keyDecision(record, unlock),
+      null,
+      "before the answer is sealed, an unlock has nothing to answer with"
+    );
+    const promoted = pk.promoteStagedKey(record, VAULT, staged.id);
+    assertEq(pk.heldKeyOf(promoted, VAULT), staged, "the enrollment answer made it the held key");
+    assert(!pk.stagedKey(promoted, VAULT), "nothing stays staged");
+    const which = pk.keyDecision(promoted, unlock);
+    assertNotEq(which, null, "the first unlock is answerable");
+    assertEq(which.key, staged, "by the promoted key");
+    assertEq(which.dropStaged, false, "no staged generation left to drop");
   });
 
   pureTest("promote and drop bind to the generation they were decided about", () => {
