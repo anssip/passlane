@@ -461,24 +461,33 @@ impl LinkTransport {
         request: &PhoneRequest,
         emitted: &EmittedRequest,
     ) -> Result<Answer, ResponseError> {
-        // No prompt once the request's answers can no longer be redeemed:
-        // there is nothing a paste could still land in. That is the
-        // total-lifetime bound, not the request's expiry — an in-time
-        // decision stays redeemable past it (SPEC §4, passlane#73).
-        if crate::approvals::now_secs() >= emitted.redeem_until {
-            return Err(ResponseError::Unavailable(format!(
-                "request {}… ({}) expired before a response was pasted; re-run the command to \
-                 ask again",
-                short(&emitted.rid),
-                request.describe()
-            )));
-        }
         let prompt = format!(
             "Paste the approval response for {} (leave empty to cancel)",
             request.describe()
         );
         let blob = loop {
-            let Some(blob) = self.terminal.read_response(&prompt) else {
+            // No prompt — the first, or any after a guided refusal —
+            // once the request's answers can no longer be redeemed:
+            // there is nothing a paste could still land in, and a
+            // person who keeps pasting the sheet secret must be told
+            // the request is dead instead of being re-prompted forever.
+            // That is the total-lifetime bound, not the request's
+            // expiry — an in-time decision stays redeemable past it
+            // (SPEC §4, passlane#73).
+            if crate::approvals::now_secs() >= emitted.redeem_until {
+                return Err(ResponseError::Unavailable(format!(
+                    "request {}… ({}) expired before a response was pasted; re-run the command \
+                     to ask again",
+                    short(&emitted.rid),
+                    request.describe()
+                )));
+            }
+            // A paste is secret material until recognized otherwise — a
+            // recovery-sheet secret is the vault's key — so it is
+            // zeroized: a refused paste is scrubbed on retry, a
+            // verified one at scope exit, and neither lingers in freed
+            // memory (the recovery prompt's own protection).
+            let Some(blob) = self.terminal.read_response(&prompt).map(Zeroizing::new) else {
                 return Err(ResponseError::Unavailable(
                     "cancelled at the terminal: no response was given".into(),
                 ));
