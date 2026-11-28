@@ -31,6 +31,7 @@
 
 pub(crate) mod enroll;
 pub(crate) mod kdf_seed;
+pub(crate) mod sheet;
 pub(crate) mod transport;
 
 use std::sync::Arc;

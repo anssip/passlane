@@ -80,6 +80,14 @@ needs it:
   even on a rejection) versus which one the prompt waited for, with the
   re-run guidance. There is no re-prompt; the recovery for a dead blob
   is a fresh request, and that comes from re-running the command.
+  The exception that stays live: a paste that is the recovery sheet's
+  secret — 40 hex characters, bare or as the versioned
+  `passlane-vkey:v=1;k=…` payload a scan of the sheet's QR gives — is
+  not a dead blob but the wrong *kind* of string, so it is refused with
+  guidance (the secret belongs on the phone: the enrollment's
+  type-the-secret-back step, or a recovery re-import) and the prompt
+  keeps waiting for the response the phone app copies after approving
+  (#88).
   Ceremonies announce their approval count up front (an enrollment is
   "one approval: create the key — answering it re-keys the vault"), and
   the approval page labels each response with the request it answers and
@@ -217,8 +225,10 @@ approve what is perceptibly one action, twice. The recorded decision:
 
 - **The sheet**: `passlane hwkey remove --secret` prompts for the
   secret printed on it (or a backed-up YubiKey slot secret — same
-  thing), opens the vault, and strips the factor. A YubiKey programmed
-  from the sheet secret opens the vault too, without removing anything.
+  thing), opens the vault, and strips the factor. The prompt accepts
+  the secret bare or as the `passlane-vkey:…` payload a scan of the
+  sheet's QR gives. A YubiKey programmed from the sheet secret opens
+  the vault too, without removing anything.
 - **The holder is gone** (device lost, pin dropped): `hwkey remove
   --secret` from the sheet is the way in. Re-pairing does not restore
   the pin: the app generates a fresh identity on every pairing, so the
