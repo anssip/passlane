@@ -80,6 +80,11 @@ impl PairingUi for TerminalPairingUi {
     fn show(&self, shown: &ShownPairing<'_>) {
         println!("Pair with the passlane app — open this link there (scan or paste it):");
         println!("{}", shown.link);
+        // The exact link on the clipboard too (passlane#93): the
+        // ceremony is terminal-bound by design, and the paste into the
+        // phone app is the next thing the person does. The QR and the
+        // printed line stay the source of truth.
+        crate::actions::copy_approval_link(shown.link);
         match render_qr(shown.link) {
             Ok(qr) => eprintln!("{qr}"),
             Err(e) => eprintln!("(no QR: {e})"),

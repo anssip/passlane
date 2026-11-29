@@ -31,7 +31,7 @@ use crate::session::{ChallengeMaterial, Grant, KeyMaterial, Session};
 pub const HARD_MAX_SESSION_SECS: u64 = 8 * 60 * 60;
 
 /// The default session cap: the approval protocol's own default
-/// (`Policy::max_session_secs`, 15 minutes).
+/// (`Policy::max_session_secs`, one hour — the passlane#94 tier).
 pub fn default_max_session_secs() -> u64 {
     Policy::default().max_session_secs
 }
@@ -49,7 +49,7 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    /// Defaults for `socket_path`: cap 900s, sweep every second.
+    /// Defaults for `socket_path`: cap 3600s, sweep every second.
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
@@ -1375,7 +1375,7 @@ mod tests {
                 .max_session_secs,
             HARD_MAX_SESSION_SECS
         );
-        assert_eq!(default_max_session_secs(), 900);
+        assert_eq!(default_max_session_secs(), 3600);
     }
 
     #[test]

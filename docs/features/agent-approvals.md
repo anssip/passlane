@@ -149,7 +149,7 @@ pending requests (`approval_pending.json`). See
    `passlane show '<entry>'` and the approval prompt offers `Approve
    once` / `Approve for this session` / `Deny`. *For this session*
    creates a timed `reveal` session in the [session
-   agent](session-agent.md) (15 minutes by default, memory only), and
+   agent](session-agent.md) (one hour by default, memory only), and
    from then on agent-facing reveals of that entry field pass without
    re-prompting until the session expires — every one of them audited as
    a `session` event in the approval log. The session is keyed by the

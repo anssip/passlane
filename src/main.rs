@@ -206,9 +206,9 @@ pub fn cli() -> Command {
                     -o --otp "Legacy alias for --vault totp, the vault that held the one-time passwords before multi-vault support."
                 ).action(ArgAction::SetTrue))
                 .arg(
-                    arg!(--session [SECS] "Hold the vault's unlock factors in the running passlane-agent (memory only, nothing in the keychain) for SECS seconds (default 900, capped by the agent). Starts the agent when none is running and a default socket path is in use.")
+                    arg!(--session [SECS] "Hold the vault's unlock factors in the running passlane-agent (memory only, nothing in the keychain) for SECS seconds (default 3600, the one-hour tier, capped by the agent). Starts the agent when none is running and a default socket path is in use.")
                         .num_args(0..=1)
-                        .default_missing_value("900")
+                        .default_missing_value("3600")
                         .value_parser(clap::value_parser!(u64))
                 )
         )

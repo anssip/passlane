@@ -410,13 +410,18 @@ pub fn emit_approval_request(
 }
 
 /// The body of a challenge-bearing request (SPEC §7): the operation, the
-/// 32-byte challenge it is answered for, and who is asking.
+/// 32-byte challenge it is answered for, who is asking, and the reuse
+/// scope the request suggests — what the approval screen offers and
+/// `emit_to`'s `requested_timed` ceiling must agree on (an `Unlock`
+/// request offers the timed scope, passlane#94; the caller decides and
+/// passes both).
 pub fn challenge_request_body(
     vault_id: &str,
     vault_name: &str,
     operation: Operation,
     challenge: &[u8],
     requester: &str,
+    scope: Scope,
 ) -> Result<Body, String> {
     if !RequestKind::from_operation(&operation).carries_challenge() {
         return Err(
@@ -438,7 +443,7 @@ pub fn challenge_request_body(
         vault_name: vault_name.to_string(),
         operation,
         requester: requester.to_string(),
-        scope: Scope::Once,
+        scope,
         challenge: Some(passlane_approval::message::SecretHex::from_bytes(challenge)),
     })
 }
@@ -1734,8 +1739,15 @@ mod tests {
             RequestKind::EnrollKey => Operation::EnrollKey,
             RequestKind::Reveal => panic!("a reveal carries no challenge"),
         };
-        let body = challenge_request_body("default", "default", operation, challenge, "test-user")
-            .unwrap();
+        let body = challenge_request_body(
+            "default",
+            "default",
+            operation,
+            challenge,
+            "test-user",
+            Scope::Once,
+        )
+        .unwrap();
         emit_to(
             dir,
             &peer,
@@ -1815,15 +1827,20 @@ mod tests {
                     field: "f".into()
                 },
                 &[0u8; 32],
-                "r"
+                "r",
+                Scope::Once
             )
             .is_err()
         );
         assert!(
-            challenge_request_body("v", "v", Operation::Unlock, &[0u8; 20], "r").is_err(),
+            challenge_request_body("v", "v", Operation::Unlock, &[0u8; 20], "r", Scope::Once)
+                .is_err(),
             "the challenge is the 32-byte KDF seed"
         );
-        assert!(challenge_request_body("v", "v", Operation::EnrollKey, &[7u8; 32], "r").is_ok());
+        assert!(
+            challenge_request_body("v", "v", Operation::EnrollKey, &[7u8; 32], "r", Scope::Once)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1854,6 +1871,7 @@ mod tests {
                 Operation::Unlock,
                 &challenge,
                 "test-user",
+                Scope::Once,
             )
             .unwrap();
             let peers = load_peers_pinned(dir).unwrap();

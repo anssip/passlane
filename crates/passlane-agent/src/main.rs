@@ -27,7 +27,7 @@ fn main() {
             clap::Arg::new("max-session-secs")
                 .long("max-session-secs")
                 .value_name("SECONDS")
-                .help("Longest session this agent will hold (default 900). Requests beyond it are refused; values above the hard cap are rejected.")
+                .help("Longest session this agent will hold (default 3600, the approval protocol's one-hour tier). Requests beyond it are refused; values above the hard cap are rejected.")
                 .value_parser(clap::value_parser!(u64)),
         )
         .arg(

@@ -671,6 +671,36 @@ pub fn copy_to_clipboard(value: &str) {
     }
 }
 
+/// Copy an approval link to the clipboard at the moment it is printed
+/// (passlane#93), with a one-line notice — request links and pairing
+/// links alike: the exact bytes the command just printed, so the desk
+/// ceremony needs no terminal selection (wrapped lines, adjacent QR
+/// rows and two-line selections were the whole recurring failure
+/// class). The printed link and QR stay the source of truth; the
+/// clipboard is the exact paste path.
+///
+/// - **Interactive terminals only**: a real TTY, exactly where the
+///   paste-prompt is. Headless and agent runs never touch the
+///   clipboard — their link is relayed from stdout, not pasted.
+/// - **No clearing timer**, unlike password copies: the link is HPKE
+///   ciphertext sealed to the paired phone, nonce-guarded by the replay
+///   store and expiring in minutes — not a secret worth scrubbing the
+///   clipboard for.
+/// - **A platform without a working clipboard degrades silently**: the
+///   printed link is still there; a failure warning would only be
+///   noise next to it.
+pub(crate) fn copy_approval_link(link: &str) {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return;
+    }
+    if let Ok(mut ctx) = Clipboard::new()
+        && ctx.set_text(link).is_ok()
+    {
+        eprintln!("Approval link copied to the clipboard.");
+    }
+}
+
 /// Copies `value` to the clipboard, then waits `timeout_secs` seconds (or until
 /// Ctrl+C) and clears the clipboard if its content still matches.
 /// This function **blocks** for the timeout duration.

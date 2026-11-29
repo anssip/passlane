@@ -8,7 +8,7 @@ secret ever being written to disk (passlane#54, [passlane-ios PLAN §3.1]).
 
 ```
 $ passlane-agent &
-passlane-agent 0.1.0 listening on /run/user/501/passlane-agent.sock (session cap 900s)
+passlane-agent 0.1.0 listening on /run/user/501/passlane-agent.sock (session cap 3600s)
 
 $ passlane --vault work unlock --session 3600
 Unlocking vault...
@@ -49,7 +49,7 @@ A **session** is one granted approval:
 | Kind | Holds | Created by | Ends |
 | --- | --- | --- | --- |
 | `unlock` | what opens the vault with no prompt: the master password, plus the hardware-key factor when it is one a session can hold (see below) | `passlane unlock --session` (later: a phone approval of `Operation::Unlock`) | expiry, revoke, `lock`, agent stop |
-| `challenge_response` | a phone-held key's 20-byte answer for one vault file version, keyed by the challenge it answers | `passlane approve --response`, `unlock --session` | first use (single-use ones), expiry, revoke, `lock`, agent stop |
+| `challenge_response` | a phone-held key's 20-byte answer for one vault file version, keyed by the challenge it answers | `passlane approve --response`, `unlock --session`, an approval granted with the **timed scope** pasted at the terminal (passlane#94) | first use (single-use ones), expiry, revoke, `lock`, agent stop |
 | `reveal` | no secret — a recorded "approve for this session" covering one entry field | the ask flow's *Approve for this session* | first use (`once`), expiry, revoke, `lock`, agent stop |
 
 Reveal sessions are keyed by the entry's **stable UUID** (the title travels
@@ -63,8 +63,14 @@ uses** — every command that opens the vault asks the agent first, so no
 password prompt and no keychain write happens until the session ends.
 
 **Duration cap.** No session may outlive the agent's cap
-(`--max-session-secs`, default 900 = the approval protocol's default).
-The cap is a hard ceiling of **8 hours** even when configured higher:
+(`--max-session-secs`, default 3600 = the approval protocol's default).
+The one-hour tier is a deliberate decision (passlane#94): the first
+15-minute tier was shorter than a desk work session, and timed sessions
+are the normal mode for unattended work ([passlane-ios PLAN
+§3.2](https://github.com/anssip/passlane-ios/blob/main/PLAN.md)). The
+trade-off: for the window's duration, a held answer opens the vault
+without re-asking — the cap is exactly the width of that door. The cap
+is a hard ceiling of **8 hours** even when configured higher:
 long-lived unlock factors widen the window on a compromised host. The
 agent refuses over-cap requests with a `too_long` error rather than
 silently clamping them.
@@ -211,7 +217,7 @@ just absent, and the chain continues with the keychain.
   leave a vault effectively unlocked through a live session.
 - **The ask flow** (`agent = ask`) offers *Approve once* / *Approve for
   this session* / *Deny*. "For this session" records a `reveal` session
-  (15 minutes by default) in the agent: agent-facing reveals of that
+  (one hour by default) in the agent: agent-facing reveals of that
   entry field — `show --out`, `list --json`, non-interactive runs — then
   pass without re-prompting until it expires, matched by the entry's
   UUID. Every such reveal is audited in `approvals.log` (`session`
@@ -243,7 +249,7 @@ asked for it, an enrollment's completes the enrollment, and neither is
 offered), the CLI asks once:
 
 ```
-Hold this approval in the session agent for 15 minutes, so commands
+Hold this approval in the session agent for 60 minutes, so commands
 until then do not ask the phone again? (y/N)
 ```
 
@@ -255,7 +261,7 @@ until then do not ask the phone again? (y/N)
   [Auto-start](#auto-start)). It never appears in non-terminal contexts
   (the non-interactive arm never reaches it) and never for answers that
   came from the agent itself.
-- An accepted offer holds the answer for 900 s (the approval protocol's
+- An accepted offer holds the answer for 3600 s (the approval protocol's
   default cap, like an "Approve for this session" reveal) as a timed
   `challenge_response` session, keyed by the vault's current seed —
   every command until expiry opens without asking the phone again; the
@@ -265,6 +271,15 @@ until then do not ask the phone again? (y/N)
   so as a warning — the vault is already open, the offer was never a
   requirement. `passlane lock` and `passlane sessions revoke` drop the
   held answer like any other session.
+
+**The approver can choose the hold themselves (passlane#94).** Unlock
+requests now offer the timed scope — the approval screen's "once /
+timed" choice — so the approver can grant a reusable window where the
+CLI's question would only be noise (a relayed approval, say). A
+response granted with the timed scope is held as a `challenge_response`
+session for exactly the window the approver granted, no question asked,
+the moment it is pasted (or deposited by `approve --response`). See
+[phone-held-key.md](phone-held-key.md) for the whole desk ceremony.
 
 ## Auto-start
 

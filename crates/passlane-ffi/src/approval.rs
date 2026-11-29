@@ -726,7 +726,8 @@ fn pairing_secret(bytes: Vec<u8>) -> Result<PairingSecret, ApprovalError> {
 // -- the surface -------------------------------------------------------------
 
 /// The default policy: the numbers the CLI, the session agent and the
-/// app all agree on (120 s clock skew, 300 s TTL, 900 s session cap).
+/// app all agree on (120 s clock skew, 300 s TTL, 3600 s session cap —
+/// the one-hour tier, passlane#94).
 #[uniffi::export]
 pub fn approval_default_policy() -> ApprovalPolicy {
     Policy::default().into()

@@ -190,7 +190,13 @@ impl ApprovalsAction {
             )));
         }
         match (&record.state, &record.link) {
-            (RequestState::Pending, Some(link)) => Ok(link.clone()),
+            (RequestState::Pending, Some(link)) => {
+                // Re-presenting a request link (passlane#93's recovery
+                // command): the clipboard gets the exact bytes too, as
+                // at first print — interactive terminals only.
+                crate::actions::copy_approval_link(link);
+                Ok(link.clone())
+            }
             (state, _) => Err(Error::new(&format!(
                 "request {} is {} — there is nothing left to approve; re-run the command that                  asked to emit a fresh request",
                 &record.rid[..record.rid.len().min(8)],
@@ -272,6 +278,10 @@ pub(crate) fn enroll_approver(
         "Link id: {} — the page must show the same id before you confirm anything.",
         &nonce[..8]
     );
+    // The exact link on the clipboard too (passlane#93): this ceremony
+    // pastes back as well, and a terminal selection of a wrapped line
+    // is how enrollments used to fail.
+    crate::actions::copy_approval_link(&link);
     print_qr(&link);
 
     // 2. The page enrolls: ECDH key + passkey, then the binding
