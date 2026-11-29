@@ -618,11 +618,13 @@ pub fn agent_running() -> bool {
 /// challenge; an agent that is configured but cannot be used is an error,
 /// like any other unusable source in the chain. The key serves only that
 /// one challenge: the fresh seed a save issues goes back to the link
-/// transport, so saving still asks the holder.
+/// transport, so saving still asks the holder. The session's expiry (a
+/// timed one) travels with the answer: it is already held until then,
+/// and nothing may extend past it (passlane#94).
 pub fn held_phone_answer(
     config: &crate::vault_registry::VaultConfig,
 ) -> Result<Option<passlane_core::challenge::ChallengeFactor>, AgentError> {
-    let Some(answer) = try_challenge_response_current(config)? else {
+    let Some((answer, held_until)) = try_challenge_response_current(config)? else {
         return Ok(None);
     };
     let seed = crate::phone_key::kdf_seed::read_kdf_seed(&config.path)
@@ -631,15 +633,18 @@ pub fn held_phone_answer(
     // seed a save issues back to the link transport (resolved only then)
     // — a save always asks the holder again.
     Ok(Some(crate::phone_key::held_answer_key(
-        config, seed, answer,
+        config, seed, answer, held_until,
     )))
 }
 
 /// [`held_phone_answer`]'s agent lookup, separated so the transport's
-/// warn-and-skip rule is not forced on the chain's error rule.
+/// warn-and-skip rule is not forced on the chain's error rule. Returns
+/// the answer with the holding session's expiry (`None` when it was a
+/// single-use one this fetch consumed).
+#[allow(clippy::type_complexity)]
 fn try_challenge_response_current(
     config: &crate::vault_registry::VaultConfig,
-) -> Result<Option<Zeroizing<Vec<u8>>>, AgentError> {
+) -> Result<Option<(Zeroizing<Vec<u8>>, Option<u64>)>, AgentError> {
     let seed = crate::phone_key::kdf_seed::read_kdf_seed(&config.path)
         .map_err(|e| AgentError::Protocol(e.message))?;
     let challenge_hex = passlane_approval::encoding::hex_encode(&seed);
@@ -662,7 +667,7 @@ fn try_challenge_response_current(
                     bytes.len()
                 )));
             }
-            Ok(Some(Zeroizing::new(bytes)))
+            Ok(Some((Zeroizing::new(bytes), expiry)))
         }
         Err(AgentError::Server {
             code: ErrorCode::NotFound,
@@ -699,10 +704,15 @@ fn note_phone_answer_backing() {
 
 /// The answer a live session holds for a phone-held key (passlane#53):
 /// exactly this vault and challenge (lower-case hex), consumed when the
-/// session is single-use. `None` when the agent is absent or holds
-/// nothing for that challenge — a vault that was saved since has a new
-/// seed, and answers for the old one are not answers for it.
-pub fn try_challenge_response(vault: &str, challenge_hex: &str) -> Option<Zeroizing<Vec<u8>>> {
+/// session is single-use — with the session's expiry when it is a timed
+/// one that keeps holding the answer after the fetch. `None` when the
+/// agent is absent or holds nothing for that challenge — a vault that
+/// was saved since has a new seed, and answers for the old one are not
+/// answers for it.
+pub fn try_challenge_response(
+    vault: &str,
+    challenge_hex: &str,
+) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
     let mut client = try_connect()?;
     match client.get_challenge_response(vault, challenge_hex) {
         Ok((response, expiry)) => {
@@ -727,7 +737,7 @@ pub fn try_challenge_response(vault: &str, challenge_hex: &str) -> Option<Zeroiz
                 );
                 return None;
             }
-            Some(Zeroizing::new(bytes))
+            Some((Zeroizing::new(bytes), expiry))
         }
         Err(AgentError::Server {
             code: ErrorCode::NotFound,
@@ -743,27 +753,37 @@ pub fn try_challenge_response(vault: &str, challenge_hex: &str) -> Option<Zeroiz
     }
 }
 
-/// Whether a live session-agent session still holds a phone answer for
-/// the vault — asked **without consuming anything**, from the
-/// secret-free session listing (the tip and the second-approval note's
-/// liveness gate, passlane#94): timed sessions until they expire,
-/// single-use ones until something takes them. An absent agent holds
-/// nothing, and an unusable one is treated the same way — its sessions
-/// could not serve a command either. Never warns: this is a UX gate,
-/// not a decision.
-pub fn holds_phone_answer(vault: &str) -> bool {
-    let Ok(mut client) = connect_result() else {
-        return false;
-    };
-    let Ok(sessions) = client.list_sessions() else {
-        return false;
-    };
-    let now = now_secs();
-    sessions.into_iter().any(|session| {
-        session.vault == vault
-            && matches!(session.grant, GrantInfo::ChallengeResponse)
-            && session.expires_at.is_none_or(|expiry| expiry > now)
-    })
+/// Marks that this process is `unlock --session`: the action holds the
+/// phone answer itself, with the requested duration and whatever the
+/// approver granted both applied (passlane#94). The transport's own
+/// session suggestions — the deposit-offer, a timed grant's automatic
+/// deposit, the tip — stand down while the marker lives, so the flow
+/// creates one session instead of an automatic one plus an explicit
+/// one, and never suggests what the running command is already doing.
+/// Drop the guard and the marker clears.
+pub(crate) struct ExplicitHold;
+
+static EXPLICIT_HOLD_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+impl ExplicitHold {
+    /// Mark this process as holding the phone answer explicitly.
+    pub(crate) fn mark() -> Self {
+        EXPLICIT_HOLD_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ExplicitHold {
+    fn drop(&mut self) {
+        EXPLICIT_HOLD_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether `unlock --session` (or anything else that holds the phone
+/// answer explicitly) is running right now.
+pub fn explicit_hold_pending() -> bool {
+    EXPLICIT_HOLD_PENDING.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Hold a phone-held key's answer in the agent (memory only) for one
@@ -834,12 +854,12 @@ pub(crate) fn deposit_answer_session(
 pub(crate) struct AgentAnswerStore;
 
 impl crate::phone_key::transport::AnswerStore for AgentAnswerStore {
-    fn take(&self, vault: &str, challenge_hex: &str) -> Option<Zeroizing<Vec<u8>>> {
+    fn take(
+        &self,
+        vault: &str,
+        challenge_hex: &str,
+    ) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
         try_challenge_response(vault, challenge_hex)
-    }
-
-    fn holds_session(&self, vault: &str) -> bool {
-        holds_phone_answer(vault)
     }
 
     fn is_running(&self) -> bool {

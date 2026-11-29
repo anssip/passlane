@@ -682,10 +682,12 @@ pub fn copy_to_clipboard(value: &str) {
 /// - **Interactive terminals only**: a real TTY, exactly where the
 ///   paste-prompt is. Headless and agent runs never touch the
 ///   clipboard — their link is relayed from stdout, not pasted.
-/// - **No clearing timer**, unlike password copies: the link is HPKE
-///   ciphertext sealed to the paired phone, nonce-guarded by the replay
-///   store and expiring in minutes — not a secret worth scrubbing the
-///   clipboard for.
+/// - **No clearing timer**, unlike password copies: an approval link
+///   is HPKE ciphertext sealed to the paired phone, nonce-guarded by
+///   the replay store and expiring in minutes — not a secret worth
+///   scrubbing the clipboard for. A pairing link is the exception: its
+///   fragment carries the raw pairing secret, so the pairing ceremony
+///   clears the clipboard when it ends (if the link is still there).
 /// - **A platform without a working clipboard degrades silently**: the
 ///   printed link is still there; a failure warning would only be
 ///   noise next to it.
@@ -698,6 +700,26 @@ pub(crate) fn copy_approval_link(link: &str) {
         && ctx.set_text(link).is_ok()
     {
         eprintln!("Approval link copied to the clipboard.");
+    }
+}
+
+/// Clear the clipboard, but only if it still holds exactly `expected`
+/// (passlane#93 review: a pairing link's fragment carries the raw
+/// pairing secret, so the copy that carried it must not outlive the
+/// ceremony — while anything the person copied since is theirs and
+/// stays). Silent on every failure: a clipboard that cannot be read or
+/// cleared is the platform's business, and the printed link is still
+/// the source of truth.
+pub(crate) fn clear_clipboard_if_it_holds(expected: &str) {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return;
+    }
+    if let Ok(mut ctx) = Clipboard::new()
+        && let Ok(current) = ctx.get_text()
+        && current == expected
+    {
+        let _ = ctx.clear();
     }
 }
 

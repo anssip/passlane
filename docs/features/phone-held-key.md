@@ -114,9 +114,11 @@ adjacent QR rows and two-line selections were the recurring failure
 class). Paste into the phone app, approve, paste the response back. The
 copy happens only where the paste-prompt does, at a real terminal; a
 headless run's link is stdout, for an agent to relay, and its clipboard
-is untouched. There is no clearing timer, unlike password copies: the
+is untouched. No clearing timer, unlike password copies: an approval
 link is HPKE ciphertext sealed to the paired phone, nonce-guarded and
-expiring in minutes — not a secret.
+expiring in minutes — not a secret. A pairing link is the exception:
+its fragment carries the raw pairing secret, so the pairing ceremony
+clears the clipboard when it ends, if the link is still there.
 
 ## The timed scope (one approval, one hour)
 
@@ -140,11 +142,20 @@ held answer opens the vault without re-asking.
 The CLI teaches this where it hurts, and only there (#94):
 
 - when an approval completes and **no session is held**, one line
-  suggests the timed scope — once per run, never while a session is
-  live (that would only nag);
+  suggests the timed scope — once per run, never while a session
+  covers what comes next (a timed window was granted, a hold landed,
+  or `unlock --session` is on its way);
 - when a run's **second approval arrives** — the save after the unlock
-  — a note says a timed approval would have bridged the unlock, here
-  and for every command that follows.
+  — a note says a timed approval would have bridged the unlock, and
+  bridges the commands that follow, until it expires or a save rotates
+  the vault's seed.
+
+The approver's chosen window is the bound on every hold of their
+answer: a granted 60 seconds is never stretched to a longer
+`--session` (the hold is capped), and an answer a live session already
+holds is not re-deposited at all. `passlane unlock --session` reports
+the phone answer's own expiry when it is shorter than the password
+session's.
 
 The deposit-offer (see [session-agent.md](session-agent.md)) remains
 the once-scoped approval's way in: the CLI's own question, asked after

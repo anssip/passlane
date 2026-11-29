@@ -27,6 +27,10 @@ enum Held {
     NotPhoneGated,
     /// The answer is in the agent until this unix time.
     Until(u64),
+    /// A live session already held it until this unix time — nothing
+    /// was re-deposited (re-depositing could only duplicate the
+    /// session or stretch it past the approver's window).
+    AlreadyKept(u64),
     /// No answer was obtained in this process.
     NoAnswer,
     /// The agent refused it; the agent's message.
@@ -37,12 +41,14 @@ enum Held {
 /// the vault alongside the password, so the session really covers repeated
 /// use — otherwise every command would have to ask the phone again.
 ///
-/// The answer's granted scope bounds the hold (passlane#94): an approval
-/// the approver gave for a 60-second window is not silently stretched to
-/// this command's `--session` duration — the hold is capped at what they
-/// chose. A once-scoped approval granted no window at all, and holding
-/// it for the requested duration is this command's own documented act
-/// (`unlock --session` has always meant exactly that).
+/// The answer's grant bounds the hold (passlane#94): an approval the
+/// approver gave for a 60-second window is not silently stretched to this
+/// command's `--session` duration — the hold is capped at what they chose.
+/// An answer a live session already holds is not re-deposited at all: the
+/// session's own deadline governs it, and a second deposit could only
+/// duplicate it. A once-scoped approval granted no window at all, and
+/// holding it for the requested duration is this command's own documented
+/// act (`unlock --session` has always meant exactly that).
 ///
 /// `opened_with` yields the answer this process obtained for the vault's
 /// current seed; `hold` hands (vault, challenge, answer, scope) to the
@@ -62,9 +68,15 @@ fn hold_phone_answer(
     };
     // The wire carries a u32; the agent enforces its own, lower, cap.
     // A timed grant is the approver's chosen window: never held longer.
-    let seconds = match answer.scope {
-        Scope::Once => secs,
-        Scope::Timed { seconds } => secs.min(seconds as u64),
+    let seconds = match answer.grant {
+        crate::phone_key::AnswerGrant::Once => secs,
+        crate::phone_key::AnswerGrant::Timed { seconds } => secs.min(seconds as u64),
+        // A live session already holds it — with its own deadline, which
+        // nothing here may extend. Re-depositing would only add a second
+        // session for the same answer.
+        crate::phone_key::AnswerGrant::HeldUntil(until) => {
+            return Held::AlreadyKept(until)
+        }
     }
     .min(u32::MAX as u64) as u32;
     match hold(
@@ -89,6 +101,14 @@ impl Action for UnlockAction {
             // `unlock --session` that spawned it.
             crate::session_agent::connect_or_start(secs)?;
         }
+        // While this action holds the phone answer itself, the
+        // transport's own session suggestions stand down (passlane#94,
+        // review round 2): this command creates one hold — the
+        // requested duration and whatever the approver granted both
+        // applied — instead of an automatic deposit plus an explicit
+        // one, and it is never told to approve with a timed session it
+        // is already using.
+        let _explicit_hold = self.session_secs.map(|_| crate::session_agent::ExplicitHold::mark());
         let unlocked = unlock_reporting_factors()?;
         match self.session_secs {
             None => {
@@ -142,14 +162,32 @@ impl Action for UnlockAction {
                     .unwrap_or_else(|| format!("+{secs}s"));
                 let phone = match held {
                     Held::NotPhoneGated => String::new(),
-                    Held::Until(_) => {
-                        " The phone's approval is held with it, so commands will not ask \
-                         again until then."
-                            .to_string()
+                    // The phone answer's own expiry: it can be shorter
+                    // than the password session's (the approver's
+                    // window capped it, or the session already holding
+                    // it ends sooner) — say so, or the message would
+                    // promise a phone-free hour the grant never gave.
+                    Held::Until(until) => {
+                        let until = chrono::DateTime::from_timestamp(until as i64, 0)
+                            .map(|t| t.to_rfc3339())
+                            .unwrap_or_else(|| format!("+{until}s"));
+                        format!(
+                            " The phone's approval is held with it until {until}, so commands \
+                             will not ask again before then."
+                        )
+                    }
+                    Held::AlreadyKept(until) => {
+                        let until = chrono::DateTime::from_timestamp(until as i64, 0)
+                            .map(|t| t.to_rfc3339())
+                            .unwrap_or_else(|| format!("+{until}s"));
+                        format!(
+                            " The phone's approval was already held by a live session until \
+                             {until}; nothing was re-deposited."
+                        )
                     }
                     Held::NoAnswer => {
                         " The phone's approval could not be kept: each command will ask \
-                         the phone again."
+                          the phone again."
                             .to_string()
                     }
                     Held::Refused(message) => {
@@ -200,7 +238,7 @@ mod tests {
             Answer {
                 response: Zeroizing::new(vec![7; 20]),
                 origin: crate::phone_key::AnswerOrigin::LinkTransport,
-                scope: Scope::Once,
+                grant: crate::phone_key::AnswerGrant::Once,
             },
         )
     }
@@ -241,7 +279,7 @@ mod tests {
     #[test]
     fn a_timed_grant_caps_the_hold_at_the_approvers_window() {
         let mut granted = opened();
-        granted.1.scope = Scope::Timed { seconds: 60 };
+        granted.1.grant = crate::phone_key::AnswerGrant::Timed { seconds: 60 };
         let held = hold_phone_answer(
             &config(true),
             3600,
@@ -255,7 +293,7 @@ mod tests {
 
         // A window longer than the request is no constraint at all.
         let mut granted = opened();
-        granted.1.scope = Scope::Timed { seconds: 7200 };
+        granted.1.grant = crate::phone_key::AnswerGrant::Timed { seconds: 7200 };
         let held = hold_phone_answer(
             &config(true),
             3600,
@@ -266,6 +304,24 @@ mod tests {
             },
         );
         assert_eq!(held, Held::Until(3_600));
+    }
+
+    /// An answer a live session already holds is never re-deposited
+    /// (passlane#94 review): a second session for the same answer could
+    /// only duplicate the first or stretch it past the approver's
+    /// window — the existing session's deadline governs, and the
+    /// command reports it.
+    #[test]
+    fn an_answer_a_session_already_holds_is_not_redeposited() {
+        let mut served = opened();
+        served.1.grant = crate::phone_key::AnswerGrant::HeldUntil(1_200);
+        let held = hold_phone_answer(
+            &config(true),
+            3600,
+            || Some(served),
+            |_, _, _, _| panic!("nothing is re-deposited"),
+        );
+        assert_eq!(held, Held::AlreadyKept(1_200));
     }
 
     #[test]

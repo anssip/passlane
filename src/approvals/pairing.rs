@@ -114,6 +114,19 @@ impl PairingUi for TerminalPairingUi {
     }
 }
 
+/// Clears the copied pairing link from the clipboard when the ceremony
+/// that printed it ends — the link's fragment carries the raw pairing
+/// secret, so the copy (passlane#93) must not outlive it. Only if the
+/// clipboard still holds exactly this link; anything copied since is
+/// the person's and stays.
+struct ClearCopiedLinkOnExit(String);
+
+impl Drop for ClearCopiedLinkOnExit {
+    fn drop(&mut self) {
+        crate::actions::clear_clipboard_if_it_holds(&self.0);
+    }
+}
+
 /// Pair with the iOS app (SPEC §5) and return the phone's pin: seal a
 /// pairing request under a fresh pairing secret, show the `pair.html`
 /// link and QR with the CLI-side confirmation code, read the app's
@@ -157,6 +170,12 @@ pub fn pair_app(
     let cli_sig =
         passlane_approval::encoding::hex_encode(&identity.verifying_key().to_sec1_bytes());
     let link = pair_link(&page, &secret.to_hex(), &request.to_base64url());
+    // The link's fragment carries the raw pairing secret (passlane#93
+    // review): the clipboard copy that carried it must not outlive this
+    // ceremony. Cleared at its end — success, cancellation or refusal —
+    // and only if the clipboard still holds this exact link, so nothing
+    // the person copied since is touched.
+    let _clear_copied_link = ClearCopiedLinkOnExit(link.clone());
     // SPEC §5's first human check: printed with the link, compared
     // against what the app shows from the decrypted request.
     let cli_code = secret.confirmation_code(&cli_enc, &cli_sig);

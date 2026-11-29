@@ -30,7 +30,7 @@ use passlane_core::vault::entities::Error;
 use zeroize::Zeroizing;
 
 use super::sheet::looks_like_sheet_secret;
-use super::{Answer, AnswerOrigin, PhoneRequest, ResponseError, ResponseSource};
+use super::{Answer, AnswerGrant, AnswerOrigin, PhoneRequest, ResponseError, ResponseSource};
 use crate::approvals::pending::{PendingStore, RequestKind, RequestState};
 use crate::approvals::{self, ApproveOutcome, Disposition, EmittedRequest, RequestTarget};
 
@@ -41,16 +41,14 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// session agent in production, a map in tests.
 pub(crate) trait AnswerStore: Send + Sync {
     /// The answer held for exactly this vault and challenge (lower-case
-    /// hex), if any. A single-use one is consumed by this call.
-    fn take(&self, vault: &str, challenge_hex: &str) -> Option<Zeroizing<Vec<u8>>>;
-
-    /// Whether a session still holds an answer for this vault — asked
-    /// **without consuming anything** (the tip and the second-approval
-    /// note's liveness gate, passlane#94): a live session anywhere —
-    /// this run's deposit, `unlock --session`, a timed approval from an
-    /// earlier command — means the suggestion must stay quiet, and an
-    /// expired or revoked one must not.
-    fn holds_session(&self, vault: &str) -> bool;
+    /// hex), if any, with the holding session's expiry when it is a
+    /// timed one that keeps holding the answer after this take. A
+    /// single-use answer is consumed by this call and has no expiry.
+    fn take(
+        &self,
+        vault: &str,
+        challenge_hex: &str,
+    ) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)>;
 
     /// Whether anything is running that could hold an answer at all.
     fn is_running(&self) -> bool;
@@ -89,15 +87,12 @@ impl FreshAnswerStore {
 }
 
 impl AnswerStore for FreshAnswerStore {
-    fn take(&self, _vault: &str, _challenge_hex: &str) -> Option<Zeroizing<Vec<u8>>> {
+    fn take(
+        &self,
+        _vault: &str,
+        _challenge_hex: &str,
+    ) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
         None
-    }
-
-    fn holds_session(&self, vault: &str) -> bool {
-        // A read, not a serve: the cached answers this wrapper exists to
-        // hide are still held, and the tip's liveness gate should see
-        // them.
-        self.inner.holds_session(vault)
     }
 
     fn is_running(&self) -> bool {
@@ -272,11 +267,13 @@ fn timed_session_tip() -> &'static str {
 /// the unlock, the moment the double-ask is felt. The save itself is
 /// irreducible (every save rotates the KDF seed), so the note names
 /// what a timed approval would have bridged — the unlock, here and for
-/// every command that follows.
+/// the commands that follow — and is honest about how far that reaches:
+/// until the window expires or a save rotates the seed, whichever
+/// comes first.
 fn second_approval_note() -> &'static str {
     "This is the second approval in one command (the save after the unlock). A timed approval \
-     would have bridged the unlock — and bridges it for every command that follows, while the \
-     session lasts."
+     would have bridged the unlock — and bridges the commands that follow, until it expires or a \
+     save rotates the vault's seed."
 }
 
 /// The reuse window an unlock request offers (passlane#94): the
@@ -387,12 +384,22 @@ pub(crate) struct LinkTransport {
     /// then the save challenge the same responder — so a second
     /// `respond` is a second approval within one run.
     approvals_asked: std::sync::atomic::AtomicUsize,
+    /// Whether this run landed a session of its own (an accepted
+    /// deposit-offer, a timed grant's hold) — the tip and the
+    /// second-approval note stay quiet then. Deliberately run-local:
+    /// a session from another path could not have covered the
+    /// challenge this approval just answered (the take before it
+    /// would have served it), and one that predates this run's save
+    /// is stale for every challenge after it — neither should silence
+    /// anything (passlane#94, review round 2).
+    session_held: std::sync::atomic::AtomicBool,
+    /// Whether the approver granted a timed window in this run: they
+    /// know the scope exists, so neither the note nor the tip teaches
+    /// it again this run.
+    timed_seen: std::sync::atomic::AtomicBool,
     /// Whether the timed-session tip has already been shown in this run
     /// (passlane#94): once per run, so a two-approval command is told
-    /// once, not twice. Whether a session is actually live is asked of
-    /// the store when it matters, not tracked here — a flag would not
-    /// see a session another path holds, and would go stale at expiry
-    /// or revocation.
+    /// once, not twice.
     tip_shown: std::sync::atomic::AtomicBool,
 }
 
@@ -417,6 +424,8 @@ impl LinkTransport {
             poll_interval: POLL_INTERVAL,
             log: crate::agent::ApprovalLog::default_path(),
             approvals_asked: std::sync::atomic::AtomicUsize::new(0),
+            session_held: std::sync::atomic::AtomicBool::new(false),
+            timed_seen: std::sync::atomic::AtomicBool::new(false),
             tip_shown: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -428,11 +437,15 @@ impl ResponseSource for LinkTransport {
 
         // An answer granted earlier — `unlock --session`, or an approval
         // deposited from another terminal — is used without asking again.
-        if let Some(response) = self.store.take(&request.vault_name, &challenge_hex) {
+        // A timed session's deadline travels with the answer: it is
+        // already held until then, and nothing may extend past it.
+        if let Some((response, held_until)) =
+            self.store.take(&request.vault_name, &challenge_hex)
+        {
             return Ok(Answer {
                 response,
                 origin: AnswerOrigin::SessionAgent,
-                scope: passlane_approval::message::Scope::Once,
+                grant: held_until.map_or(AnswerGrant::Once, AnswerGrant::HeldUntil),
             });
         }
 
@@ -497,50 +510,63 @@ impl ResponseSource for LinkTransport {
         }
 
         // A second approval within one run (the save after the unlock,
-        // passlane#94): the moment the double-ask is felt, and the
-        // proof no session covered the run — had the unlock's answer
-        // been held, the unlock would not have gone through here and
-        // this would be the first ask. A session that landed mid-run
-        // (the unlock approved with the timed scope) or that another
-        // path holds (`unlock --session` served the unlock through the
-        // chain, not this transport) covers the vault from here on, so
-        // the note stays quiet — the store is asked, live, because a
-        // stale flag would not see those paths and would go quiet too
-        // late after an expiry or revocation.
+        // passlane#94): the moment the double-ask is felt. The note is
+        // quiet when the approver already granted a timed window this
+        // run — they know the scope exists — and when this run landed
+        // a session of its own (an accepted offer); a run whose unlock
+        // rode a session never reaches a second approval here at all
+        // (no request was emitted for it).
         let approvals_before = self
             .approvals_asked
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let second_in_run = approvals_before >= 1;
 
         let outcome = if self.interactive {
-            if second_in_run && !self.store.holds_session(&request.vault_name) {
+            if second_in_run
+                && !self.timed_seen.load(std::sync::atomic::Ordering::SeqCst)
+                && !self.session_held.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 self.terminal.note(second_approval_note());
             }
             match self.answered_at_the_terminal(request, &emitted) {
-                Ok((answer, scope)) => {
-                    // The paste verified. A timed scope means the
+                Ok(answer) => {
+                    // The paste verified. A timed grant means the
                     // approver chose the hold themselves (passlane#94):
                     // the answer is deposited for exactly the window
                     // they granted, and no further question is asked. A
-                    // once scope keeps the deposit-offer (passlane#77) —
+                    // once grant keeps the deposit-offer (passlane#77) —
                     // the CLI's own suggestion, one question, never two.
-                    match scope {
-                        passlane_approval::message::Scope::Timed { seconds } => {
-                            self.hold_answer(request, &answer, seconds)
+                    // Both stand down under `unlock --session`, which
+                    // holds the answer itself with the requested
+                    // duration and the approver's grant both applied.
+                    match answer.grant {
+                        AnswerGrant::Timed { seconds } => {
+                            self.timed_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                            if !crate::session_agent::explicit_hold_pending() {
+                                self.hold_answer(request, &answer, seconds);
+                            }
                         }
-                        passlane_approval::message::Scope::Once => {
-                            self.offer_to_hold(request, &answer)
+                        AnswerGrant::HeldUntil(_) => {}
+                        AnswerGrant::Once => {
+                            if !crate::session_agent::explicit_hold_pending() {
+                                self.offer_to_hold(request, &answer);
+                            }
                         }
                     }
-                    // No session is held — this approval's included, and
-                    // none that another path holds for the vault (the
-                    // store is asked, live) — and the approver did not
-                    // try for one: the next command will re-ask, so they
-                    // are told — once per run — that the approval screen
-                    // has a way out (passlane#94). Never while a session
-                    // is live: the tip would only nag.
-                    if scope == passlane_approval::message::Scope::Once
-                        && !self.store.holds_session(&request.vault_name)
+                    // No session covers what comes next — nothing this
+                    // run landed, no timed window granted, no explicit
+                    // hold on its way — so the next command will re-ask,
+                    // and the person is told, once per run, that the
+                    // approval screen has a way out (passlane#94). The
+                    // gating is run-local on purpose: a session from
+                    // another path could not have covered the challenge
+                    // just answered (the take before it would have
+                    // served it), and one that predates a save is stale
+                    // for every challenge after it.
+                    if answer.grant == AnswerGrant::Once
+                        && !self.timed_seen.load(std::sync::atomic::Ordering::SeqCst)
+                        && !self.session_held.load(std::sync::atomic::Ordering::SeqCst)
+                        && !crate::session_agent::explicit_hold_pending()
                         && !self.tip_shown.swap(true, std::sync::atomic::Ordering::SeqCst)
                     {
                         self.terminal.note(timed_session_tip());
@@ -637,7 +663,8 @@ impl LinkTransport {
 
     /// Deposit the answer and report the outcome as a note: held until
     /// when, or a warning naming what is missing. Never a failure — the
-    /// command already has its answer.
+    /// command already has its answer. A landed hold is this run's own
+    /// session, which the tip and the second-approval note respect.
     fn deposit_answer(
         &self,
         request: &PhoneRequest,
@@ -658,6 +685,7 @@ impl LinkTransport {
                      early.",
                     request.vault_name
                 ));
+                self.session_held.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             Err(why) => {
                 self.terminal
@@ -683,14 +711,14 @@ impl LinkTransport {
     ///   way to the phone app — refused with guidance naming the
     ///   response the prompt waits for.
     ///
-    /// Returns the answer and the scope the approver granted (a timed
-    /// scope is the approver holding the answer themselves, passlane#94;
-    /// the caller decides what to do with that).
+    /// The returned [`Answer`] carries the scope the approver granted:
+    /// a timed window is their chosen bound, and every later hold
+    /// respects it (passlane#94).
     fn answered_at_the_terminal(
         &self,
         request: &PhoneRequest,
         emitted: &EmittedRequest,
-    ) -> Result<(Answer, passlane_approval::message::Scope), ResponseError> {
+    ) -> Result<Answer, ResponseError> {
         let prompt = format!(
             "Paste the approval response for {} (leave empty to cancel)",
             request.describe()
@@ -768,17 +796,19 @@ impl LinkTransport {
                             "the approved response carried no answer".into(),
                         ));
                     };
-                    Ok((
-                        Answer {
-                            response,
-                            origin: AnswerOrigin::LinkTransport,
-                            // The approver's chosen reuse window travels
-                            // with the answer: nothing downstream may
-                            // hold it longer (passlane#94).
-                            scope,
+                    Ok(Answer {
+                        response,
+                        origin: AnswerOrigin::LinkTransport,
+                        // The approver's chosen reuse window travels with
+                        // the answer: nothing downstream may hold it
+                        // longer (passlane#94).
+                        grant: match scope {
+                            passlane_approval::message::Scope::Once => AnswerGrant::Once,
+                            passlane_approval::message::Scope::Timed { seconds } => {
+                                AnswerGrant::Timed { seconds }
+                            }
                         },
-                        scope,
-                    ))
+                    })
                 }
                 ApproveOutcome::Denied { reason, .. } => Err(ResponseError::Denied(
                     reason.unwrap_or_else(|| "no reason given".into()),
@@ -878,14 +908,14 @@ impl LinkTransport {
             .max(1);
         let deadline = Instant::now() + self.max_wait.unwrap_or(Duration::from_secs(left));
         loop {
-            if let Some(response) = self
+            if let Some((response, held_until)) = self
                 .store
                 .take(&request.vault_name, &request.challenge_hex())
             {
                 return Ok(Answer {
                     response,
                     origin: AnswerOrigin::SessionAgent,
-                    scope: passlane_approval::message::Scope::Once,
+                    grant: held_until.map_or(AnswerGrant::Once, AnswerGrant::HeldUntil),
                 });
             }
             // A refusal recorded by `passlane approve --response` ends the
@@ -1055,33 +1085,34 @@ pub(crate) mod tests {
     }
 
     impl AnswerStore for MemoryStore {
-        fn take(&self, vault: &str, challenge_hex: &str) -> Option<Zeroizing<Vec<u8>>> {
+        fn take(
+            &self,
+            vault: &str,
+            challenge_hex: &str,
+        ) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
             self.takes.fetch_add(1, Ordering::SeqCst);
             let key = (vault.to_string(), challenge_hex.to_string());
             let mut answers = self.answers.lock().unwrap();
             // The agent's own semantics: a timed session serves every
-            // fetch until it expires (nothing is consumed); a
-            // single-use answer is consumed by the one command that
-            // takes it.
-            let held = answers.get(&key)?;
-            match held.1 {
-                Some(expiry) if expiry <= crate::approvals::now_secs() => {
+            // fetch until it expires (nothing is consumed, and its
+            // expiry travels with the answer); a single-use answer is
+            // consumed by the one command that takes it.
+            let expiry = answers.get(&key)?.1;
+            match expiry {
+                // A live timed session: served, kept for the next fetch.
+                Some(later) if later > crate::approvals::now_secs() => {
+                    let answer = answers[&key].0.clone();
+                    Some((Zeroizing::new(answer), expiry))
+                }
+                // An expired timed session: gone, and removed so the
+                // next ask mints a fresh request.
+                Some(_) => {
                     answers.remove(&key);
                     None
                 }
-                Some(_) => Some(Zeroizing::new(held.0.clone())),
-                None => answers.remove(&key).map(|(answer, _)| Zeroizing::new(answer)),
+                // A single-use answer: consumed by this very fetch.
+                None => answers.remove(&key).map(|(answer, _)| (Zeroizing::new(answer), None)),
             }
-        }
-
-        fn holds_session(&self, vault: &str) -> bool {
-            self.answers
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|((v, _), (_, live))| {
-                    v == vault && live.is_none_or(|l| l > crate::approvals::now_secs())
-                })
         }
 
         fn is_running(&self) -> bool {
@@ -1110,12 +1141,12 @@ pub(crate) mod tests {
     pub(crate) struct NoAgent;
 
     impl AnswerStore for NoAgent {
-        fn take(&self, _vault: &str, _challenge_hex: &str) -> Option<Zeroizing<Vec<u8>>> {
+        fn take(
+            &self,
+            _vault: &str,
+            _challenge_hex: &str,
+        ) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
             None
-        }
-
-        fn holds_session(&self, _vault: &str) -> bool {
-            false
         }
 
         fn is_running(&self) -> bool {
@@ -1363,6 +1394,8 @@ pub(crate) mod tests {
                 poll_interval: Duration::from_millis(5),
                 log: crate::agent::ApprovalLog::at(&log_path),
                 approvals_asked: AtomicUsize::new(0),
+                session_held: std::sync::atomic::AtomicBool::new(false),
+                timed_seen: std::sync::atomic::AtomicBool::new(false),
                 tip_shown: std::sync::atomic::AtomicBool::new(false),
             };
             Self {
@@ -2109,11 +2142,13 @@ pub(crate) mod tests {
     }
 
     /// When the unlock rode a live **timed** session, the save is the
-    /// run's first ask — no note — and the session is still covering
-    /// the vault, so the tip never appears either: nothing left to
-    /// suggest.
+    /// run's first ask — no second-approval note. The save rotates the
+    /// KDF seed, though, so the session (keyed to the old one) can no
+    /// longer spare the next unlock: the tip fires — nothing else will
+    /// (passlane#94, review round 2: a session that cannot serve the
+    /// next challenge is not "live" in the sense that matters).
     #[test]
-    fn a_live_timed_session_draws_neither_the_note_nor_the_tip() {
+    fn a_served_timed_session_keeps_the_note_quiet_but_the_save_stales_it() {
         let rig = Rig::new(
             true,
             true,
@@ -2125,16 +2160,30 @@ pub(crate) mod tests {
                 pasting(|keys, shown| Some(page_answer(keys, shown, Some(ANSWER))))(env)
             }),
         );
-        // The unlock is served by the still-live session: no request.
-        rig.ask(Operation::Unlock).unwrap();
+        // The unlock is served by the still-live session: no request,
+        // and the session's deadline travels with the answer — nothing
+        // downstream may hold it past that.
+        let served = rig.ask(Operation::Unlock).unwrap();
+        assert_eq!(served.response.as_slice(), ANSWER);
+        assert_eq!(served.origin, AnswerOrigin::SessionAgent);
+        assert!(
+            matches!(served.grant, AnswerGrant::HeldUntil(_)),
+            "the serving session's deadline bounds the answer: {:?}",
+            served.grant
+        );
         // The save — a fresh challenge the session cannot hold — is
-        // this transport's first ask, and completes without drawing the
-        // note or the tip.
+        // this transport's first ask, so the note stays quiet.
         rig.ask(Operation::Save).unwrap();
         let notes = rig.terminal().notes();
         assert!(
-            notes.is_empty(),
-            "a session covers the vault: nothing to suggest: {notes:?}"
+            !notes
+                .iter()
+                .any(|n| n.contains("second approval in one command")),
+            "the save was the first ask of this run: {notes:?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("Approve with a timed session")),
+            "the save rotated the seed: the next unlock re-asks: {notes:?}"
         );
     }
 
@@ -2492,6 +2541,8 @@ pub(crate) mod tests {
             poll_interval: Duration::from_millis(5),
             log: crate::agent::ApprovalLog::at(state.path().join("approvals.log")),
             approvals_asked: AtomicUsize::new(0),
+            session_held: std::sync::atomic::AtomicBool::new(false),
+            timed_seen: std::sync::atomic::AtomicBool::new(false),
             tip_shown: std::sync::atomic::AtomicBool::new(false),
         };
         let err = transport
@@ -2521,13 +2572,13 @@ pub(crate) mod tests {
     }
 
     impl AnswerStore for CountingStore {
-        fn take(&self, vault: &str, challenge_hex: &str) -> Option<Zeroizing<Vec<u8>>> {
+        fn take(
+            &self,
+            vault: &str,
+            challenge_hex: &str,
+        ) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
             self.takes.fetch_add(1, Ordering::SeqCst);
             self.inner.take(vault, challenge_hex)
-        }
-
-        fn holds_session(&self, vault: &str) -> bool {
-            self.inner.holds_session(vault)
         }
 
         fn is_running(&self) -> bool {
@@ -2742,6 +2793,8 @@ pub(crate) mod tests {
             poll_interval: Duration::from_millis(5),
             log: crate::agent::ApprovalLog::at(state.path().join("approvals.log")),
             approvals_asked: AtomicUsize::new(0),
+            session_held: std::sync::atomic::AtomicBool::new(false),
+            timed_seen: std::sync::atomic::AtomicBool::new(false),
             tip_shown: std::sync::atomic::AtomicBool::new(false),
         };
         let answer = transport
@@ -2762,11 +2815,12 @@ pub(crate) mod tests {
     }
 
     impl AnswerStore for RefusingDeposit {
-        fn take(&self, vault: &str, challenge_hex: &str) -> Option<Zeroizing<Vec<u8>>> {
+        fn take(
+            &self,
+            vault: &str,
+            challenge_hex: &str,
+        ) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
             self.inner.take(vault, challenge_hex)
-        }
-        fn holds_session(&self, vault: &str) -> bool {
-            self.inner.holds_session(vault)
         }
         fn is_running(&self) -> bool {
             true

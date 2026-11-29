@@ -115,19 +115,33 @@ pub(crate) enum AnswerOrigin {
     LinkTransport,
 }
 
-/// An answer, and how it got here.
+/// How an answer, and how it got here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Answer {
     pub response: Zeroizing<Vec<u8>>,
     pub origin: AnswerOrigin,
-    /// The reuse scope the approver granted on the approval that
-    /// produced this answer (passlane#94): a timed window is the
-    /// approver's chosen bound, and nothing downstream may hold the
-    /// answer longer than it. `Once` for answers that did not come
-    /// from a freshly granted approval (a held session served it, or
-    /// it arrived from elsewhere) — their reuse is governed where they
-    /// are held.
-    pub scope: passlane_approval::message::Scope,
+    pub grant: AnswerGrant,
+}
+
+/// What bounds how far this answer may be held (passlane#94): the
+/// approver's grant, a live session that already holds it, or nothing.
+/// Every later hold — the transport's automatic deposit, `unlock
+/// --session`'s explicit one — must respect it: the approver's chosen
+/// window is never silently stretched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnswerGrant {
+    /// No reuse was granted (a once-scoped approval), or the
+    /// provenance carries no bound. Holding the answer for a requested
+    /// duration is then the holder's own documented act — what
+    /// `unlock --session` has always meant.
+    Once,
+    /// The approver granted this many seconds of reuse: nothing may
+    /// hold the answer longer.
+    Timed { seconds: u32 },
+    /// A live session already holds this answer until this unix second:
+    /// re-depositing would only duplicate it, and nothing may extend
+    /// past the deadline.
+    HeldUntil(u64),
 }
 
 /// How answers reach this process. The real one is the link transport
@@ -157,7 +171,7 @@ impl ResponseSource for FixedAnswer {
             Ok(Answer {
                 response: self.answer.clone(),
                 origin: AnswerOrigin::LinkTransport,
-                scope: passlane_approval::message::Scope::Once,
+                grant: AnswerGrant::Once,
             })
         } else {
             Err(ResponseError::Unavailable(format!(
@@ -252,10 +266,15 @@ pub(crate) fn save_only_key(
 /// challenge it was approved for (the file's current seed) and hands
 /// every other challenge — the fresh seed a save issues — to the link
 /// transport, so a save after a session-backed open still asks the
-/// holder instead of failing on a stale answer.
+/// holder instead of failing on a stale answer. The session's own
+/// deadline travels with it: the answer is already held until then,
+/// and nothing may extend past it.
 pub(crate) struct HeldAnswer {
     seed: [u8; CHALLENGE_LEN],
     answer: Zeroizing<Vec<u8>>,
+    /// The expiry of the session that holds this answer, if it is a
+    /// timed one — `None` for a single-use answer this fetch consumed.
+    held_until: Option<u64>,
     transport: Arc<dyn ResponseSource>,
 }
 
@@ -268,7 +287,9 @@ impl ResponseSource for HeldAnswer {
             return Ok(Answer {
                 response: self.answer.clone(),
                 origin: AnswerOrigin::SessionAgent,
-                scope: passlane_approval::message::Scope::Once,
+                grant: self
+                    .held_until
+                    .map_or(AnswerGrant::Once, AnswerGrant::HeldUntil),
             });
         }
         self.transport.respond(request)
@@ -310,11 +331,13 @@ pub(crate) fn transport_source(config: &VaultConfig) -> Result<Arc<dyn ResponseS
 /// The challenge-response key for opening a vault with a session-held
 /// answer: the answer serves its own challenge, and every other
 /// challenge — the fresh seed a save issues — goes to the transport, so a
-/// session-backed open still asks the holder before saving.
+/// session-backed open still asks the holder before saving. The
+/// session's deadline travels with the answer (see [`HeldAnswer`]).
 pub(crate) fn held_answer_key(
     config: &VaultConfig,
     seed: [u8; CHALLENGE_LEN],
     answer: Zeroizing<Vec<u8>>,
+    held_until: Option<u64>,
 ) -> ChallengeFactor {
     responder_key(
         &vault_identity(config),
@@ -322,6 +345,7 @@ pub(crate) fn held_answer_key(
         Arc::new(HeldAnswer {
             seed,
             answer,
+            held_until,
             transport: Arc::new(LazyTransport {
                 config: config.clone(),
             }),
@@ -528,7 +552,7 @@ pub(crate) mod tests {
             Ok(Answer {
                 response: Zeroizing::new(hmac_sha1(&self.secret, &request.challenge).to_vec()),
                 origin: self.origin,
-                scope: passlane_approval::message::Scope::Once,
+                grant: AnswerGrant::Once,
             })
         }
     }
