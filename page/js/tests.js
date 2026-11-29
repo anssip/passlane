@@ -826,7 +826,7 @@ test("approve page: an unlock with a held key and a challenge is approvable", ()
     vault_name: "work",
     operation: { kind: "unlock" },
     challenge: "5a".repeat(32),
-  });
+  }, 1000);
   if (!gate.canApprove) throw new Error(gate.note);
   if (!gate.note.includes("holds for vault 'work'")) throw new Error(gate.note);
 });
@@ -838,7 +838,7 @@ test("approve page: a vault with no held key cannot be approved", () => {
       vault_name: "work",
       operation: { kind },
       challenge: "5a".repeat(32),
-    });
+    }, 1000);
     if (gate.canApprove) throw new Error(kind);
     if (!gate.note.includes("holds no key for vault 'work'")) throw new Error(gate.note);
     if (!gate.note.includes("hwkey add --phone")) throw new Error(gate.note);
@@ -854,6 +854,7 @@ test("approve page: a request without a challenge cannot open anything", () => {
       operation: { kind: "unlock" },
       challenge: null,
     },
+    1000,
   );
   if (gate.canApprove) throw new Error("no challenge, no answer");
   if (!gate.note.includes("no challenge")) throw new Error(gate.note);
@@ -867,6 +868,7 @@ test("approve page: enrollment is always possible and says it replaces", () => {
   const fresh = phoneKeyGate(
     { keys: {} },
     { vault_id: "work", vault_name: "work", operation: { kind: "enroll_key" }, challenge: "00".repeat(32) },
+    1000,
   );
   if (!fresh.canApprove) throw new Error(fresh.note);
   if (fresh.replacing) throw new Error("nothing to replace");
@@ -875,6 +877,7 @@ test("approve page: enrollment is always possible and says it replaces", () => {
   const again = phoneKeyGate(
     { keys: { work: { key: {} } } },
     { vault_id: "work", vault_name: "work", operation: { kind: "enroll_key" }, challenge: "00".repeat(32) },
+    1000,
   );
   if (!again.canApprove) throw new Error(again.note);
   if (!again.replacing) throw new Error("an existing key is being replaced");

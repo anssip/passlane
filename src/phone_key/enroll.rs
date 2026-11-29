@@ -1,21 +1,25 @@
-//! Enrolling a phone-held key: the holder creates the key and its
-//! recovery sheet, then the vault is re-keyed to it.
+//! Enrolling a phone-held key: the holder's single approval creates the
+//! key and its recovery sheet, and re-keys the vault with it.
 //!
 //! The order is the one the issue requires (SPEC §7):
 //!
 //! 1. The vault arrives open, with the factors it has today (the caller
 //!    opens it through the unlock chain).
-//! 2. Ask the holder to create a key for the vault (`EnrollKey`). The
-//!    holder answers only once the recovery sheet has been scanned back, so
-//!    this step returning *is* the scan-back confirmation the CLI waits
-//!    for. Nothing has been re-keyed while it was pending. The challenge
-//!    is the vault file's current KDF seed, so an enrollment that exited
-//!    with the link resumes on the answer approved elsewhere.
-//! 3. Re-key: save with the challenge-response factor. The save asks the
-//!    holder for the new seed's answer.
-//! 4. Open the saved file with that answer. This is the proof that the
-//!    enrollment works — the holder's key is the one the vault now needs —
-//!    and it runs before anything is persisted.
+//! 2. Re-key, in ONE approval (passlane#89). The save generates the seed
+//!    the vault will be written with and challenges the holder's key
+//!    with it: that challenge is the `EnrollKey` request. The holder
+//!    answers only once the recovery sheet has been scanned back, so
+//!    the answer returning *is* the scan-back confirmation the CLI
+//!    waits for — and it is also the challenge response the write uses,
+//!    which is what makes one approval enough. The CLI cannot pick the
+//!    seed (keepass-ng generates it inside the save; no public API
+//!    accepts a caller-chosen one — see docs/features/phone-held-key.md
+//!    for the recorded decision), so it mints the request at the write
+//!    instead: the request's challenge is the seed the vault is written
+//!    with, literally.
+//! 3. Open the saved file with that same answer. This is the proof that
+//!    the enrollment works — the holder's key is the one the vault now
+//!    needs — and it runs before anything is persisted.
 //!
 //! The caller records the factor in the registry, and rolls it back
 //! (see [`rollback_enrollment`]) if that fails.
@@ -27,8 +31,8 @@ use passlane_core::vault::keepass_vault::KeepassVault;
 use zeroize::Zeroizing;
 
 use super::{
-    ANSWER_LEN, Answer, CHALLENGE_LEN, FixedAnswer, PhoneRequest, ResponseError, ResponseSource,
-    fixed_key, kdf_seed, save_only_key,
+    Answer, CHALLENGE_LEN, FixedAnswer, PhoneRequest, ResponseError, ResponseSource,
+    enrolling_key, fixed_key, kdf_seed,
 };
 use crate::vault_registry::VaultConfig;
 
@@ -55,21 +59,61 @@ pub(crate) fn rollback_enrollment(vault: &mut KeepassVault) -> Result<(), Error>
     vault.update_challenge_response(None)
 }
 
-/// The holder's answer to the re-key, kept for the open that proves it.
-struct RecordingSource {
+/// The enrollment's single approval, on its way into the re-key write:
+/// the holder is asked for the create-key answer (the request the
+/// responder minted for the seed the write is about to use), the file on
+/// disk is checked to still be the one this enrollment opened, and the
+/// (seed, answer) pair is recorded for the proving open.
+struct EnrollingSource {
     inner: Arc<dyn ResponseSource>,
-    last_save: Mutex<Option<SaveAnswer>>,
+    /// The vault file's path, re-read when the answer arrives.
+    path: String,
+    /// The file's KDF seed when the enrollment began: the file this
+    /// command's in-memory vault was opened from. The write the answer
+    /// is about to authorize must land on that file, not on whatever a
+    /// sync client put at the path while the approval was waited for.
+    opened_from: [u8; CHALLENGE_LEN],
+    recorded: Mutex<Option<SaveAnswer>>,
 }
 
-/// A save's answer: the seed it was for, and the answer itself.
+/// The re-key write's answer: the seed the vault is written with, and
+/// the holder's answer to it.
 type SaveAnswer = ([u8; CHALLENGE_LEN], Zeroizing<Vec<u8>>);
 
-impl ResponseSource for RecordingSource {
+impl ResponseSource for EnrollingSource {
     fn respond(&self, request: &PhoneRequest) -> Result<Answer, ResponseError> {
         let answer = self.inner.respond(request)?;
-        if request.operation == passlane_approval::message::Operation::Save {
-            *self.last_save.lock().unwrap() = Some((request.challenge, answer.response.clone()));
+        // A replacement while the approval was being waited for must not
+        // be saved over: the re-key writes this in-memory vault over the
+        // file, and a sync client may have put another vault at the path
+        // during the (human-paced) wait. The seed tells — nothing of
+        // ours has touched the file since this enrollment opened it — so
+        // a seed that no longer matches refuses the answer before any
+        // write, leaving the replacement exactly as it landed. The save
+        // then aborts with the vault in memory restored to the factors
+        // it had. The window this leaves, between the check and the
+        // write itself, is the microseconds of the re-key, not the
+        // minutes an approval can take.
+        match kdf_seed::read_kdf_seed(&self.path) {
+            Ok(seed) if seed == self.opened_from => {}
+            Ok(_) => {
+                return Err(ResponseError::Unavailable(
+                    "the vault file changed while its key creation approval was being waited \
+                     for (a sync client may have replaced it); nothing was re-keyed and \
+                     nothing was enrolled — the file stands as it is. Re-run the command to \
+                     ask again."
+                        .into(),
+                ))
+            }
+            Err(e) => {
+                return Err(ResponseError::Unavailable(format!(
+                    "the vault file could not be re-read before the re-key ({}); nothing was \
+                     re-keyed and nothing was enrolled. Re-run the command to ask again.",
+                    e.message
+                )))
+            }
         }
+        *self.recorded.lock().unwrap() = Some((request.challenge, answer.response.clone()));
         Ok(answer)
     }
 }
@@ -93,66 +137,27 @@ pub(crate) fn enroll(
         )));
     }
 
-    // 2. Create the key, and wait for the recovery sheet to be scanned
-    //    back. The challenge is the vault file's current KDF seed: a
-    //    proof value the CLI cannot check itself (it never learns the
-    //    secret — step 4 is the check) that is stable for as long as the
-    //    file is. That stability is what lets an enrollment resume: run
-    //    without a terminal, the command exits with the link, the owner
-    //    approves elsewhere, and the re-run finds the approved answer
-    //    by this same challenge. A save in between changes the seed, and
-    //    with it the challenge, so a stale approval is simply not found.
-    let proof = kdf_seed::read_kdf_seed(&config.path)?;
-    let request = PhoneRequest {
-        vault_id: vault_id.to_string(),
-        vault_name: config.name.clone(),
-        operation: passlane_approval::message::Operation::EnrollKey,
-        challenge: proof,
-    };
-    let created = source
-        .respond(&request)
-        .map_err(|e| Error::new(&e.to_string()))?;
-    if created.response.len() != ANSWER_LEN {
-        return Err(Error::new(&format!(
-            "the holder returned a {}-byte answer, not {ANSWER_LEN}",
-            created.response.len()
-        )));
-    }
-
-    // A replacement while the approval was being waited for must not be
-    // saved over: the re-key below writes this in-memory vault over the
-    // file, and a sync client may have put another vault at the path
-    // during the (human-paced) wait. The seed tells — nothing of ours
-    // has touched the file since the challenge was minted from it — so
-    // a seed that no longer matches aborts the enrollment before any
-    // save, leaving the replacement exactly as it landed. The window
-    // between this check and the save is the one the rollback's
-    // re-check also accepts (microseconds), not the minutes an approval
-    // can take.
-    let on_disk = kdf_seed::read_kdf_seed(&config.path)?;
-    if on_disk != proof {
-        return Err(Error::new(
-            "the vault file changed while its key creation approval was being waited for (a sync \
-             client may have replaced it); nothing was re-keyed and nothing was enrolled — the \
-             file stands as it is. Re-run the command to ask again.",
-        ));
-    }
-
-    // 3. Re-key. If the save fails the vault type restores its previous
-    //    factor in memory and the file on disk is untouched.
-    let recording = Arc::new(RecordingSource {
+    // 2. Re-key in one approval. If the save fails — the holder never
+    //    answered, the request expired, the file was replaced — the
+    //    vault type restores its previous factor in memory and the file
+    //    on disk is untouched.
+    let opened_from = kdf_seed::read_kdf_seed(&config.path)?;
+    let recording = Arc::new(EnrollingSource {
         inner: source,
-        last_save: Mutex::new(None),
+        path: config.path.clone(),
+        opened_from,
+        recorded: Mutex::new(None),
     });
-    vault.update_challenge_factor(Some(save_only_key(
+    vault.update_challenge_factor(Some(enrolling_key(
         vault_id,
         &config.name,
         recording.clone(),
     )))?;
 
-    // 4. Prove it: open the file as it is on disk with the one answer the
-    //    save obtained. Anything wrong here is undone before returning —
-    //    except a replaced file, which nothing of ours may touch again.
+    // 3. Prove it: open the file as it is on disk with the one answer the
+    //    approval produced. Anything wrong here is undone before
+    //    returning — except a replaced file, which nothing of ours may
+    //    touch again.
     match prove_enrollment(config, password, &recording) {
         Ok(()) => {}
         Err(ProofFailure::FileReplaced(e)) => return Err(e),
@@ -172,7 +177,7 @@ pub(crate) fn enroll(
 fn undo_failed_enrollment(
     config: &VaultConfig,
     vault: &mut KeepassVault,
-    recording: &RecordingSource,
+    recording: &EnrollingSource,
     e: Error,
 ) -> Error {
     // Re-check whose write is on disk before saving over it: the
@@ -180,7 +185,7 @@ fn undo_failed_enrollment(
     // the rollback's save must clobber nothing but this
     // enrollment's own re-keyed file.
     let recorded = recording
-        .last_save
+        .recorded
         .lock()
         .unwrap()
         .as_ref()
@@ -229,11 +234,16 @@ enum ProofFailure {
 fn prove_enrollment(
     config: &VaultConfig,
     password: &str,
-    recording: &RecordingSource,
+    recording: &EnrollingSource,
 ) -> Result<(), ProofFailure> {
-    let (seed, answer) = recording.last_save.lock().unwrap().clone().ok_or_else(|| {
-        ProofFailure::Failed(Error::new("the save did not ask the holder for an answer"))
-    })?;
+    let (seed, answer) = recording
+        .recorded
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| {
+            ProofFailure::Failed(Error::new("the save did not ask the holder for an answer"))
+        })?;
     let on_disk = kdf_seed::read_kdf_seed(&config.path).map_err(|e| {
         ProofFailure::Failed(Error::new(&format!(
             "the vault file could not be re-read: {}",
@@ -268,7 +278,7 @@ fn prove_enrollment(
 mod tests {
     use super::*;
     use crate::phone_key::tests::{MockPhone, config_for, hmac_sha1};
-    use crate::phone_key::{AnswerOrigin, open_key};
+    use crate::phone_key::open_key;
     use passlane_approval::message::Operation;
     use passlane_core::vault::vault_trait::PasswordVault;
 
@@ -293,7 +303,11 @@ mod tests {
     }
 
     #[test]
-    fn enrollment_creates_the_key_then_re_keys_and_proves_it() {
+    fn the_single_approval_re_keys_the_vault_and_proves_it() {
+        // passlane#89: one approval. The create-key request's challenge
+        // is the seed the re-key write itself uses — the holder's answer
+        // IS the write's challenge response, and the proof reuses it
+        // without a second ask.
         let dir = tempfile::tempdir().unwrap();
         let (config, _) = plain_vault(dir.path());
         let seed_before = kdf_seed::read_kdf_seed(&config.path).unwrap();
@@ -303,25 +317,19 @@ mod tests {
         let enrollment = enroll(&config, &mut vault, "master-pw", "work", phone.clone()).unwrap();
         assert!(enrollment.enrolled_at > 0);
 
-        // Exactly two asks: create the key (with the scan-back gating its
-        // answer), then the answer to the new seed. The proof open reuses
-        // that answer instead of asking a third time.
+        // Exactly one ask: the create-key approval (gated on the
+        // scan-back), whose answer the write used and the proof reused.
+        // The two-step path — a separate save approval — is gone.
         let asked = phone.asked();
+        assert_eq!(asked.len(), 1, "one approval: {asked:?}");
+        assert_eq!(asked[0].operation, Operation::EnrollKey);
+        // The approval's challenge is the seed the file was written
+        // with, not the seed the vault arrived with.
         assert_eq!(
-            asked
-                .iter()
-                .map(|r| r.operation.clone())
-                .collect::<Vec<_>>(),
-            [Operation::EnrollKey, Operation::Save]
-        );
-        // The proof challenge is the file's seed as it was; the save's is
-        // the seed it wrote.
-        assert_eq!(asked[0].challenge, seed_before);
-        assert_eq!(
-            asked[1].challenge,
+            asked[0].challenge,
             kdf_seed::read_kdf_seed(&config.path).unwrap()
         );
-        assert_ne!(asked[0].challenge, asked[1].challenge);
+        assert_ne!(asked[0].challenge, seed_before);
 
         // The vault now needs the phone, and opens with it.
         assert!(open_failure(&config.path, None).contains("Incorrect key"));
@@ -330,12 +338,32 @@ mod tests {
             KeepassVault::open_with_challenge_factor("master-pw", &config.path, None, Some(&key))
                 .is_ok()
         );
+        // And the next save asks afresh, for its own new seed.
+        let mark = phone.mark();
+        let key = open_key(&config, phone.clone()).unwrap();
+        let mut vault =
+            KeepassVault::open_with_challenge_factor("master-pw", &config.path, None, Some(&key))
+                .unwrap();
+        vault
+            .save_one_credential(passlane_core::vault::entities::Credential::new(
+                None, "pw", "Example", "user", None, None,
+            ))
+            .unwrap();
+        assert_eq!(
+            phone
+                .asked_since(mark)
+                .iter()
+                .map(|r| r.operation.clone())
+                .collect::<Vec<_>>(),
+            [Operation::Unlock, Operation::Save]
+        );
     }
 
     #[test]
     fn a_holder_that_never_confirms_the_sheet_enrolls_nothing() {
         // The holder refuses at the key-creation step — which is exactly
         // what a recovery sheet that was never scanned back amounts to.
+        // The refusal reaches the save before anything is written.
         let dir = tempfile::tempdir().unwrap();
         let (config, before) = plain_vault(dir.path());
         let phone = Arc::new(MockPhone::new(&SECRET));
@@ -353,50 +381,7 @@ mod tests {
         );
         // The vault was never re-keyed: byte for byte as it was.
         assert_eq!(std::fs::read(&config.path).unwrap(), before);
-        assert_eq!(phone.asked().len(), 1, "it never got as far as a save");
-    }
-
-    #[test]
-    fn a_refused_re_key_leaves_the_vault_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let (config, before) = plain_vault(dir.path());
-        let phone = Arc::new(MockPhone::new(&SECRET));
-        // Answer the key creation, refuse the save.
-        let refuse_save = RefusingSave {
-            inner: phone.clone(),
-        };
-        let mut vault = KeepassVault::open("master-pw", &config.path, None, None).unwrap();
-        let err = enroll(
-            &config,
-            &mut vault,
-            "master-pw",
-            "work",
-            Arc::new(refuse_save),
-        )
-        .unwrap_err();
-        assert!(
-            err.message
-                .contains("refused by the approver: not this save"),
-            "{}",
-            err.message
-        );
-        assert_eq!(std::fs::read(&config.path).unwrap(), before);
-        assert!(KeepassVault::open("master-pw", &config.path, None, None).is_ok());
-    }
-
-    /// Answers everything but the re-key.
-    struct RefusingSave {
-        inner: Arc<MockPhone>,
-    }
-
-    impl ResponseSource for RefusingSave {
-        fn respond(&self, request: &PhoneRequest) -> Result<Answer, ResponseError> {
-            if request.operation == Operation::Save {
-                self.inner.respond(request)?;
-                return Err(ResponseError::Denied("not this save".into()));
-            }
-            self.inner.respond(request)
-        }
+        assert_eq!(phone.asked().len(), 1, "it was asked exactly once");
     }
 
     /// A holder that answers the create-key approval while a sync client
@@ -441,12 +426,12 @@ mod tests {
             err.message
         );
         // The replacement stands, byte for byte — the re-key never saved
-        // over it — and no save was ever asked for.
+        // over it — and the single approval was the only ask.
         assert_eq!(std::fs::read(&config.path).unwrap(), replacement_bytes);
         assert_eq!(
             phone.asked().len(),
             1,
-            "the create-key approval was answered; no save followed"
+            "the create-key approval was answered; nothing followed"
         );
     }
 
@@ -483,99 +468,20 @@ mod tests {
         assert!(phone.asked().is_empty());
     }
 
-    #[test]
-    fn an_exited_enrollment_resumes_on_the_answer_approved_elsewhere() {
-        let dir = tempfile::tempdir().unwrap();
-        let (config, before) = plain_vault(dir.path());
-        let phone = Arc::new(MockPhone::new(&SECRET));
-
-        // Run 1: the answer is "nowhere to be kept" — as when no session
-        // agent is running — so nothing is enrolled.
-        phone.refuse(ResponseError::Unavailable("no terminal, no agent".into()));
-        let mut vault = KeepassVault::open("master-pw", &config.path, None, None).unwrap();
-        enroll(&config, &mut vault, "master-pw", "work", phone.clone()).unwrap_err();
-        assert_eq!(std::fs::read(&config.path).unwrap(), before);
-        let asked_run_1 = phone.asked();
-        assert_eq!(asked_run_1.len(), 1);
-        assert_eq!(asked_run_1[0].operation, Operation::EnrollKey);
-
-        // The owner approves run 1's request from elsewhere; the agent
-        // holds that answer for its challenge.
-        phone.allow();
-        let kept = HeldAnswers::new(&asked_run_1[0].challenge, &SECRET);
-
-        // Run 2 finds it without asking again, then goes on to re-key.
-        let answering = Resuming {
-            kept,
-            inner: phone.clone(),
-        };
-        let mut vault = KeepassVault::open("master-pw", &config.path, None, None).unwrap();
-        enroll(
-            &config,
-            &mut vault,
-            "master-pw",
-            "work",
-            Arc::new(answering),
-        )
-        .unwrap();
-        assert_eq!(
-            phone.asked()[1..]
-                .iter()
-                .map(|r| r.operation.clone())
-                .collect::<Vec<_>>(),
-            [Operation::Save],
-            "run 2 asked only for the re-key"
-        );
-        assert!(open_failure(&config.path, None).contains("Incorrect key"));
-    }
-
-    /// What the session agent holds after `passlane approve --response`:
-    /// one answer, for one challenge.
-    struct HeldAnswers {
-        challenge: [u8; CHALLENGE_LEN],
-        answer: Zeroizing<Vec<u8>>,
-    }
-
-    impl HeldAnswers {
-        fn new(challenge: &[u8; CHALLENGE_LEN], secret: &[u8]) -> Self {
-            Self {
-                challenge: *challenge,
-                answer: Zeroizing::new(hmac_sha1(secret, challenge).to_vec()),
-            }
-        }
-    }
-
-    /// A source like the link transport with a session agent: an answer
-    /// already held is returned without asking; anything else is asked.
-    struct Resuming {
-        kept: HeldAnswers,
-        inner: Arc<MockPhone>,
-    }
-
-    impl ResponseSource for Resuming {
-        fn respond(&self, request: &PhoneRequest) -> Result<Answer, ResponseError> {
-            if request.challenge == self.kept.challenge {
-                return Ok(Answer {
-                    response: self.kept.answer.clone(),
-                    origin: AnswerOrigin::SessionAgent,
-                });
-            }
-            self.inner.respond(request)
-        }
-    }
-
     /// A recording of a save that already happened: one (seed, answer)
-    /// pair, as the real RecordingSource would hold it.
-    fn primed_recording(seed: [u8; CHALLENGE_LEN]) -> Arc<RecordingSource> {
+    /// pair, as the real EnrollingSource would hold it.
+    fn primed_recording(seed: [u8; CHALLENGE_LEN]) -> Arc<EnrollingSource> {
         struct NeverAsked;
         impl ResponseSource for NeverAsked {
             fn respond(&self, _: &PhoneRequest) -> Result<Answer, ResponseError> {
                 unreachable!("the proof reads the recording, not the source")
             }
         }
-        Arc::new(RecordingSource {
+        Arc::new(EnrollingSource {
             inner: Arc::new(NeverAsked),
-            last_save: Mutex::new(Some((
+            path: String::new(),
+            opened_from: seed,
+            recorded: Mutex::new(Some((
                 seed,
                 Zeroizing::new(hmac_sha1(&SECRET, &seed).to_vec()),
             ))),

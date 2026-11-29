@@ -24,13 +24,13 @@ import {
   answerForDecision,
   computeResponse,
   describeOperation,
-  dropStagedKey,
   generateSecret,
   importSecret,
   isPhoneKeyOperation,
   keyDecision,
   newKeyRecord,
-  promoteStagedKey,
+  promoteFirstStagedKey,
+  promoteNewerStagedKey,
   sheetInstructions,
   sheetText,
   stageKey,
@@ -220,8 +220,8 @@ export function challengeBytes(body) {
  * so the node tests cover the wiring decisions (the ceremony itself is
  * phonekey.js's, also tested).
  */
-export function phoneKeyGate(record, body) {
-  const which = keyDecision(record, body);
+export function phoneKeyGate(record, body, requestTs) {
+  const which = keyDecision(record, body, requestTs);
   const challenge = challengeBytes(body);
   if (body.operation.kind === "enroll_key") {
     return {
@@ -478,7 +478,7 @@ async function main() {
   // needs is prepared before any button works: without a held key (or
   // without a challenge) there is nothing to approve.
   if (phoneKeyRequest) {
-    const gate = phoneKeyGate(record, body);
+    const gate = phoneKeyGate(record, body, envelope.header.ts);
     const note = document.createElement("p");
     note.className = "note";
     note.textContent = gate.note;
@@ -490,10 +490,12 @@ async function main() {
    * Enrollment's gate: create the key, show the recovery sheet, and only
    * prepare the answer once the sheet's secret has been typed back from
    * a copy. The key is *staged* beside any held one — an aborted
-   * ceremony must not destroy a working factor; the enrollment's own
-   * save (answered with the staged key) promotes it. Returns the answer
-   * hex, or null when the ceremony stopped itself (the caller stops
-   * with it: nothing was answered).
+   * ceremony must not destroy a working factor — and the caller
+   * promotes it when this decision is sealed (passlane#89: the
+   * enrollment's own answer re-keys the vault, so it is the enrollment's
+   * last step). Returns the answer hex with the key record it staged,
+   * or null when the ceremony stopped itself (the caller stops with it:
+   * nothing was answered).
    */
   const runEnrollment = async () => {
     if (heldKey(record, body.vault_id)) {
@@ -539,11 +541,19 @@ async function main() {
     }
     const keyRecord = newKeyRecord(body.vault_id, body.vault_name, hmacKey);
     keyRecord.sheetConfirmedAt = Date.now();
+    // The challenge this answer was computed for — the seed the
+    // enrollment's re-key write uses (passlane#89). It is what proves a
+    // later unlock belongs to that write: a vault whose file carries
+    // this seed is the file the enrollment left.
+    keyRecord.enrolledChallenge = challengeBytes(body) ? body.challenge : null;
     // Stage it — inside one transaction, against the record as it is on
     // disk now: another tab's enrollment may have completed meanwhile,
     // and its key must survive this one's.
     await mutateApprover(record.rkid, (current) => stageKey(current, body.vault_id, keyRecord));
-    return toHex(await computeResponse(hmacKey, challengeBytes(body)));
+    return {
+      answerHex: toHex(await computeResponse(hmacKey, challengeBytes(body))),
+      keyRecord,
+    };
   };
 
   const decide = async (decision, reason) => {
@@ -569,21 +579,37 @@ async function main() {
       $("deny").disabled = true;
       if (decision === "allow" && body.operation.kind === "enroll_key") {
         $("status").textContent = "Waiting for the recovery sheet to be confirmed…";
-        answerHex = await runEnrollment();
-        if (answerHex == null) {
+        const enrolled = await runEnrollment();
+        if (enrolled == null) {
           // The ceremony stopped itself and re-enabled the buttons;
           // nothing was answered, so nothing leaves this page.
           return;
         }
+        answerHex = enrolled.answerHex;
+        // This answer re-keyed the vault (passlane#89: the request's
+        // challenge is the seed that write uses, and no save approval
+        // follows), so it is the enrollment's last step — but it
+        // promotes the key only while the vault holds no key. A held key
+        // means another enrollment is in play: this answer's write can
+        // still lose to it (the CLI refuses to save over a changed
+        // file), and then the held key must keep answering. The proof
+        // either way is the first unlock: one whose challenge is this
+        // enrollment's own promotes the key; any other leaves it
+        // outstanding, inert until its challenge appears on a file.
+        pendingTransition = {
+          key: enrolled.keyRecord,
+          promote: true,
+          onlyWhenVacant: true,
+        };
       } else if (decision === "allow" && phoneKeyRequest) {
-        const which = keyDecision(record, body);
+        const which = keyDecision(record, body, envelope.header.ts);
         if (which) {
           answerHex = toHex(await computeResponse(which.key.key, challengeBytes(body)));
-          // The transitions this answer implies are persisted only after
+          // The promotion this answer implies is persisted only after
           // the assertion succeeds (below), and bound to the exact key
           // generation the answer was computed with — a cancelled
-          // passkey prompt changes nothing, and a key another tab staged
-          // in between is neither promoted nor dropped by this decision.
+          // passkey prompt changes nothing, and a generation another
+          // tab staged in between is never moved by this decision.
           pendingTransition = which;
         }
       }
@@ -612,16 +638,27 @@ async function main() {
       }
       if (pendingTransition) {
         await mutateApprover(record.rkid, (current) => {
-          let next = current;
-          if (pendingTransition.promote) {
-            next = promoteStagedKey(next, body.vault_id, pendingTransition.key.id);
-          }
-          if (pendingTransition.dropStaged) {
-            // The staged generation's id, not the held key's that
-            // answered: the drop forgets the abandoned enrollment.
-            next = dropStagedKey(next, body.vault_id, pendingTransition.stagedId);
-          }
-          return next;
+          if (!pendingTransition.promote) return current;
+          // The guards run here, against the record as it is on disk
+          // now: the passkey prompt above was human-paced, and another
+          // tab may have promoted a newer key during it. The vacancy
+          // check (a first enrollment promotes only a keyless vault)
+          // and the mint-order check (a challenge-matching request
+          // deposes only what an older request promoted) both see the
+          // other tab's promotion — the page's snapshot never does.
+          return pendingTransition.onlyWhenVacant
+            ? promoteFirstStagedKey(
+                current,
+                body.vault_id,
+                pendingTransition.key.id,
+                envelope.header.ts
+              )
+            : promoteNewerStagedKey(
+                current,
+                body.vault_id,
+                pendingTransition.key.id,
+                envelope.header.ts
+              );
         });
       }
       $("response").value = blob;

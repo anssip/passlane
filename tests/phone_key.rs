@@ -478,15 +478,29 @@ impl World {
         String::from_utf8_lossy(&out.stdout).to_string()
     }
 
-    /// The full enrollment: exit with the link, approve from elsewhere
-    /// (after the recovery sheet is scanned back), re-run, approve the
-    /// re-key. Leaves the vault phone-gated.
+    /// The full enrollment, the one-approval way (passlane#89): the
+    /// command waits without a terminal (its single approval is minted
+    /// inside the re-key write, so it cannot exit and be re-run), the
+    /// owner approves from elsewhere once the sheet is scanned back, and
+    /// the answer the agent holds completes the ceremony. Leaves the
+    /// vault phone-gated.
     fn enroll(&self) {
-        let (stdout, stderr) = self.run_refused(&["hwkey", "add", "--phone"]);
-        let link = first_link(&stdout).expect("the enrollment link is on stdout");
-        assert!(stderr.contains("passlane approve --response"), "{stderr}");
+        let mut child = self.spawn(&["hwkey", "add", "--phone"]);
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let (before, link) = read_output_until_link(&mut reader);
+        assert!(link.contains("approve.html#"), "{link}");
+        // The ceremony is announced as one approval, and the request it
+        // waits for is the create-key one — there is no second approval.
+        assert!(before.contains("one approval"), "{before}");
+        assert!(
+            before.contains("re-keys the vault"),
+            "the announcement says what the one request does: {before}"
+        );
+        assert!(before.contains("recovery sheet"), "{before}");
+
         // Nothing has happened to the vault yet: no key exists, no factor
-        // is recorded, the file is byte for byte as it was.
+        // is recorded, the file is byte for byte as it was — the write
+        // only happens once the answer returns.
         assert_eq!(
             std::fs::read(&self.vault_path).unwrap(),
             self.vault_before_enrollment
@@ -503,18 +517,20 @@ impl World {
             approved.contains("enrolling a phone-held key"),
             "{approved}"
         );
-
-        // The re-run answers the enrollment from the agent, then asks for
-        // the re-key and waits for it.
-        let mut child = self.spawn(&["hwkey", "add", "--phone"]);
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let save_link = read_until_link(&mut reader);
-        assert!(save_link.contains("approve.html#"), "{save_link}");
-        let approved = self.approve_ok(&save_link);
+        // The deposit continues the *waiting* command — the enrollment
+        // never exited, so the guidance must not tell the owner to
+        // re-run it (that would start a fresh enrollment and refuse).
         assert!(
-            approved.contains("saving vault"),
-            "the re-key is a save approval: {approved}"
+            approved.contains("The command that is enrolling continues now"),
+            "{approved}"
         );
+        assert!(
+            !approved.contains("Re-run"),
+            "no re-run guidance for an enrollment: {approved}"
+        );
+
+        // The waiting command takes the deposited answer, re-keys, proves
+        // the enrollment, and records the factor.
         let rest = finish(child, reader);
         assert!(
             rest.status.success(),
@@ -626,18 +642,27 @@ fn first_link(text: &str) -> Option<String> {
 }
 
 /// Read lines (blocking) until a request link is printed; the CLI prints
-/// the link as soon as it needs the approval.
-fn read_until_link(reader: &mut impl BufRead) -> String {
+/// the link as soon as it needs the approval. Everything read before the
+/// link is returned with it.
+fn read_output_until_link(reader: &mut impl BufRead) -> (String, String) {
     let deadline = Instant::now() + Duration::from_secs(60);
+    let mut seen = String::new();
     loop {
         assert!(Instant::now() < deadline, "no request link was printed");
         let mut line = String::new();
         let read = reader.read_line(&mut line).expect("the command's stdout");
         assert!(read > 0, "the command exited before asking for approval");
+        seen.push_str(&line);
         if let Some(link) = first_link(&line) {
-            return link;
+            return (seen, link);
         }
     }
+}
+
+/// Read lines (blocking) until a request link is printed; the CLI prints
+/// the link as soon as it needs the approval.
+fn read_until_link(reader: &mut impl BufRead) -> String {
+    read_output_until_link(reader).1
 }
 
 /// Wait for a spawned child to finish, collecting what remained of its
@@ -665,7 +690,7 @@ fn finish(mut child: Child, mut reader: impl BufRead) -> Output {
 }
 
 #[test]
-fn enrollment_rekeys_the_vault_through_two_remote_approvals() {
+fn enrollment_rekeys_the_vault_through_one_remote_approval() {
     let world = World::new();
     world.enroll();
 
@@ -691,10 +716,12 @@ fn enrollment_rekeys_the_vault_through_two_remote_approvals() {
         "the sheet secret opens the phone-enrolled vault"
     );
 
-    // What the CLI asked of the phone: create the key, then the re-key.
-    assert_eq!(world.phone.asked(), [Operation::EnrollKey, Operation::Save]);
+    // What the CLI asked of the phone: the one create-key approval. The
+    // two-step path — a separate save approval for the re-key — is gone
+    // (passlane#89).
+    assert_eq!(world.phone.asked(), [Operation::EnrollKey]);
 
-    // The audit trail correlates both approvals.
+    // The audit trail records the one approval, asked and decided.
     let log = std::fs::read_to_string(world.approvals.join("approvals.log")).unwrap();
     let events: Vec<serde_json::Value> = log
         .lines()
@@ -707,9 +734,14 @@ fn enrollment_rekeys_the_vault_through_two_remote_approvals() {
             .any(|e| e["field"] == "enroll_key" && e["event"] == "request")
     );
     assert!(
-        events.iter().any(|e| e["field"] == "save"
+        events.iter().any(|e| e["field"] == "enroll_key"
             && e["event"] == "decision"
             && e["decision"] == "approved")
+    );
+    assert!(
+        !events.iter().any(|e| e["field"] == "save"),
+        "the re-key never asked for a save approval: {:?}",
+        events
     );
 }
 
@@ -718,14 +750,18 @@ fn an_enrollment_without_the_scan_back_leaves_the_vault_unchanged() {
     let world = World::new();
 
     // The phone never answers an enrollment whose sheet was not scanned
-    // back — and without an answer there is nothing to approve.
-    let (stdout, _) = world.run_refused(&["hwkey", "add", "--phone"]);
-    let link = first_link(&stdout).expect("the enrollment link is on stdout");
+    // back — and without an answer the waiting command has nothing to
+    // take: stop it, leaving the request it emitted pending.
+    let mut child = world.spawn(&["hwkey", "add", "--phone"]);
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let link = read_until_link(&mut reader);
     let refusal = world.phone.approve_link(&link).unwrap_err();
     assert!(
         refusal.contains("the recovery sheet was not scanned back"),
         "{refusal}"
     );
+    child.kill().expect("the waiting enrollment stops");
+    let _ = child.wait();
 
     // The vault is untouched, no key exists, no factor is recorded.
     assert_eq!(
@@ -745,16 +781,27 @@ fn an_enrollment_without_the_scan_back_leaves_the_vault_unchanged() {
 #[test]
 fn a_denied_enrollment_leaves_the_vault_unchanged() {
     let world = World::new();
-    let (stdout, _) = world.run_refused(&["hwkey", "add", "--phone"]);
-    let link = first_link(&stdout).unwrap();
+    let mut child = world.spawn(&["hwkey", "add", "--phone"]);
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let link = read_until_link(&mut reader);
     world.phone.scan_back();
     world.phone.deny_next("not this vault");
     let out = world.approve(&link);
     assert!(!out.status.success());
+    let denied_out = String::from_utf8_lossy(&out.stderr);
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("denied enrolling a phone-held key"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        denied_out.contains("denied enrolling a phone-held key"),
+        "{denied_out}"
+    );
+
+    // The waiting command sees the refusal and stops; the file is as it
+    // was, and nothing was recorded.
+    let done = finish(child, reader);
+    assert!(!done.status.success(), "a denied enrollment must not succeed");
+    let stderr = String::from_utf8_lossy(&done.stderr);
+    assert!(
+        stderr.contains("refused by the approver"),
+        "the waiting command is told it was refused: {stderr}"
     );
     assert_eq!(
         std::fs::read(&world.vault_path).unwrap(),
@@ -764,6 +811,7 @@ fn a_denied_enrollment_leaves_the_vault_unchanged() {
         world.phone.sheet_secret(&world.phone_uid()).is_none(),
         "no key was created"
     );
+    assert!(world.phone_key().is_none());
 }
 
 #[test]
@@ -1049,7 +1097,7 @@ fn a_second_enrollment_is_refused_and_paring_is_needed_without_a_pin() {
     );
     assert_eq!(
         world.phone.asked().len(),
-        2,
+        1,
         "the phone is asked nothing new"
     );
 

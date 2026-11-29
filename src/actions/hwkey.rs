@@ -191,8 +191,10 @@ impl HwKeyAction {
         ));
 
         // 2. Open the vault on the factors it has today — through the
-        //    unlock chain, like any command — then create the key (gated
-        //    on the recovery sheet) and re-key.
+        //    unlock chain, like any command — then re-key in one
+        //    approval: the save's own fresh seed is the create-key
+        //    request, and its answer re-keys the vault (gated on the
+        //    recovery sheet's scan-back).
         let unlocked = unlock_keepass(ChallengeKey::Given(None))?;
         let mut password = unlocked.factors.master_password.to_string();
         let recorded = enroll_and_record(
@@ -350,13 +352,16 @@ impl HwKeyAction {
 }
 
 /// The enrollment ceremony's approval count, announced before the first
-/// request goes out (passlane#72): the second approval's link arriving
-/// unannounced after the first paste is when users lose track of which
-/// response is current, so the sequence is named up front.
+/// request goes out (passlane#72): an approval's link arriving
+/// unannounced is when users lose track of which response is current, so
+/// what the one request does is named up front — and passlane#89 made it
+/// one request: the create-key approval answers the very challenge the
+/// re-key write uses, so no second approval exists.
 pub(crate) fn enrollment_approval_notice() -> &'static str {
-    "This enrollment needs 2 approvals from that device: create the key, then save the vault \
-     with it. Each approval answers its own fresh request — paste only the response the \
-     terminal is waiting for; a response from an earlier request is refused."
+    "This enrollment needs one approval from that device: create the key on it (print or save \
+     the recovery sheet, then scan it back) — answering that request also re-keys the vault \
+     with the key. Paste only the response the terminal is waiting for; a response from an \
+     earlier request is refused."
 }
 
 /// Record (or clear) the vault's enrolled factor in the registry.
@@ -533,11 +538,10 @@ pub(crate) fn enroll_and_record(
     source: Arc<dyn ResponseSource>,
     record: &dyn Fn(Option<PhoneKeyConfig>) -> Result<(), Error>,
 ) -> Result<PhoneKeyConfig, Error> {
-    // The holder-side identity, derived (not random): a resumed
-    // enrollment — the re-run that consumes an approval given to the
-    // first — asks under the same id the first one did, so the holder's
-    // key is found; and a later rename keeps it, since the path does not
-    // move.
+    // The holder-side identity, derived (not random): an enrollment
+    // asked again after a refusal or expiry asks under the same id the
+    // first one did, so the holder's key is found where it was created;
+    // and a later rename keeps it, since the path does not move.
     let vault_uid = PhoneKeyConfig::assigned_vault_uid(&holder_kid, &config.path);
     let enrollment = crate::phone_key::enroll::enroll(config, vault, password, &vault_uid, source)?;
     let phone_key = PhoneKeyConfig {
@@ -937,11 +941,15 @@ mod tests {
     #[test]
     fn the_enrollment_announces_its_approval_sequence_up_front() {
         // passlane#72: the ceremony's approvals must be countable by the
-        // user — the count, both steps, and the one-paste rule.
+        // user — the count (one, passlane#89), what the one request does,
+        // and the one-paste rule.
         let notice = enrollment_approval_notice();
-        assert!(notice.contains("2 approvals"), "{notice}");
+        assert!(notice.contains("one approval"), "{notice}");
         assert!(notice.contains("create the key"), "{notice}");
-        assert!(notice.contains("save the vault"), "{notice}");
+        assert!(
+            notice.contains("re-keys the vault"),
+            "it says the one request is the re-key too: {notice}"
+        );
         assert!(
             notice.contains("only the response the terminal is waiting for"),
             "{notice}"

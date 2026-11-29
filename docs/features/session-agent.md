@@ -239,7 +239,7 @@ The answer can instead outlive that one process.
 
 After an interactive approval is pasted and verified for a **vault
 open** (an `Unlock` approval — a save's answer belongs to the save that
-asked for it, an enrollment's proves the holder, and neither is
+asked for it, an enrollment's completes the enrollment, and neither is
 offered), the CLI asks once:
 
 ```
