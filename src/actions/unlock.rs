@@ -42,13 +42,16 @@ enum Held {
 /// use — otherwise every command would have to ask the phone again.
 ///
 /// The answer's grant bounds the hold (passlane#94): an approval the
-/// approver gave for a 60-second window is not silently stretched to this
-/// command's `--session` duration — the hold is capped at what they chose.
-/// An answer a live session already holds is not re-deposited at all: the
-/// session's own deadline governs it, and a second deposit could only
-/// duplicate it. A once-scoped approval granted no window at all, and
-/// holding it for the requested duration is this command's own documented
-/// act (`unlock --session` has always meant exactly that).
+/// approver gave until a deadline keeps only what remains of that window
+/// — the verifier's deadline, not a fresh window from hold time, so the
+/// work between the paste and this hold (decrypting the vault, creating
+/// the password session) cannot stretch the grant. A grant whose window
+/// has already passed is not held at all. An answer a live session
+/// already holds is not re-deposited: the session's own deadline governs
+/// it, and a second deposit could only duplicate it. A once-scoped
+/// approval granted no window, and holding it for the requested duration
+/// is this command's own documented act (`unlock --session` has always
+/// meant exactly that).
 ///
 /// `opened_with` yields the answer this process obtained for the vault's
 /// current seed; `hold` hands (vault, challenge, answer, scope) to the
@@ -67,10 +70,17 @@ fn hold_phone_answer(
         return Held::NoAnswer;
     };
     // The wire carries a u32; the agent enforces its own, lower, cap.
-    // A timed grant is the approver's chosen window: never held longer.
     let seconds = match answer.grant {
         crate::phone_key::AnswerGrant::Once => secs,
-        crate::phone_key::AnswerGrant::Timed { seconds } => secs.min(seconds as u64),
+        crate::phone_key::AnswerGrant::Timed { until } => {
+            let remaining = until.saturating_sub(crate::approvals::now_secs());
+            if remaining == 0 {
+                return Held::Refused(
+                    "the approval's reuse window had already passed".into(),
+                );
+            }
+            secs.min(remaining)
+        }
         // A live session already holds it — with its own deadline, which
         // nothing here may extend. Re-depositing would only add a second
         // session for the same answer.
@@ -271,29 +281,38 @@ mod tests {
         assert_eq!(held, Held::Until(1_900));
     }
 
-    /// A timed grant is the approver's chosen window (passlane#94): the
-    /// hold never outlives it, however long `--session` asked for. A
-    /// once-scoped approval granted no window, so the requested duration
-    /// stands — that extension has always been what `unlock --session`
-    /// means.
+    /// A timed grant is the approver's chosen window, as the verifier's
+    /// deadline (passlane#94, review round 3): the hold keeps only what
+    /// remains of it — however long `--session` asked for, and however
+    /// long the work between the paste and this hold took. A
+    /// once-scoped approval granted no window, so the requested
+    /// duration stands — that extension has always been what
+    /// `unlock --session` means.
     #[test]
-    fn a_timed_grant_caps_the_hold_at_the_approvers_window() {
+    fn a_timed_grant_caps_the_hold_at_the_remaining_window() {
+        let now = crate::approvals::now_secs();
+        // Sixty seconds (minus whatever this test's own run time eats)
+        // left of the grant: that is all that may be held, even for
+        // `--session 3600`.
         let mut granted = opened();
-        granted.1.grant = crate::phone_key::AnswerGrant::Timed { seconds: 60 };
+        granted.1.grant = crate::phone_key::AnswerGrant::Timed { until: now + 60 };
         let held = hold_phone_answer(
             &config(true),
             3600,
             || Some(granted),
             |_, _, _, scope| {
-                assert_eq!(scope, Scope::Timed { seconds: 60 });
-                Ok(1_060)
+                assert!(
+                    matches!(scope, Scope::Timed { seconds } if (1..=60).contains(&seconds)),
+                    "the hold keeps at most the remaining window: {scope:?}"
+                );
+                Ok(1_234)
             },
         );
-        assert_eq!(held, Held::Until(1_060));
+        assert_eq!(held, Held::Until(1_234));
 
         // A window longer than the request is no constraint at all.
         let mut granted = opened();
-        granted.1.grant = crate::phone_key::AnswerGrant::Timed { seconds: 7200 };
+        granted.1.grant = crate::phone_key::AnswerGrant::Timed { until: now + 7200 };
         let held = hold_phone_answer(
             &config(true),
             3600,
@@ -304,6 +323,26 @@ mod tests {
             },
         );
         assert_eq!(held, Held::Until(3_600));
+    }
+
+    /// A grant whose window closed before the hold is not held at all
+    /// (passlane#94, review round 3): the vault work between the paste
+    /// and the deposit must not revive an expired approval.
+    #[test]
+    fn an_expired_timed_grant_is_not_held() {
+        let now = crate::approvals::now_secs();
+        let mut granted = opened();
+        granted.1.grant = crate::phone_key::AnswerGrant::Timed { until: now - 1 };
+        let held = hold_phone_answer(
+            &config(true),
+            3600,
+            || Some(granted),
+            |_, _, _, _| panic!("an expired grant is not held"),
+        );
+        assert!(
+            matches!(&held, Held::Refused(message) if message.contains("reuse window")),
+            "{held:?}"
+        );
     }
 
     /// An answer a live session already holds is never re-deposited

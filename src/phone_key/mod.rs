@@ -135,9 +135,11 @@ pub(crate) enum AnswerGrant {
     /// duration is then the holder's own documented act — what
     /// `unlock --session` has always meant.
     Once,
-    /// The approver granted this many seconds of reuse: nothing may
-    /// hold the answer longer.
-    Timed { seconds: u32 },
+    /// The approver granted reuse until this unix second — the
+    /// verifier's own deadline for the grant, so a hold landing later
+    /// keeps only what remains of the window instead of restarting it,
+    /// and a hold whose window has already passed is skipped.
+    Timed { until: u64 },
     /// A live session already holds this answer until this unix second:
     /// re-depositing would only duplicate it, and nothing may extend
     /// past the deadline.

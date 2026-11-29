@@ -19,6 +19,7 @@ pub mod unlock;
 pub mod vault;
 
 use std::io::IsTerminal;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::keychain;
@@ -671,6 +672,33 @@ pub fn copy_to_clipboard(value: &str) {
     }
 }
 
+/// The process's clipboard handle, created once and kept alive for the
+/// process's life (passlane#93, review round 3): on X11, clipboard
+/// content lives only as long as an owning process serves it — dropping
+/// the handle right after a copy would make the success notice a lie on
+/// exactly the setups that have no clipboard manager to inherit the
+/// content. macOS, Windows and Wayland hold the content in the
+/// OS/compositor, so the lifetime matters only on X11, where the
+/// interactive ceremonies (pairing, enrollment, the approval prompt)
+/// outlive the paste by design. Short-lived commands (`approvals
+/// link`) still rely on the platform's persistence — a clipboard
+/// manager, or the OS-held clipboard everywhere else; passlane will
+/// not fork a daemon for that.
+static CLIPBOARD: Mutex<Option<Clipboard>> = Mutex::new(None);
+
+/// Run `f` with the process's clipboard handle, creating it once; the
+/// handle is kept in [`CLIPBOARD`] afterwards, so the copy outlives
+/// this call. Nothing happens when the platform has no clipboard.
+fn with_clipboard(f: impl FnOnce(&mut Clipboard)) {
+    let mut guard = CLIPBOARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        *guard = Clipboard::new().ok();
+    }
+    if let Some(ctx) = guard.as_mut() {
+        f(ctx);
+    }
+}
+
 /// Copy an approval link to the clipboard at the moment it is printed
 /// (passlane#93), with a one-line notice — request links and pairing
 /// links alike: the exact bytes the command just printed, so the desk
@@ -696,9 +724,9 @@ pub(crate) fn copy_approval_link(link: &str) {
     if !std::io::stdin().is_terminal() {
         return;
     }
-    if let Ok(mut ctx) = Clipboard::new()
-        && ctx.set_text(link).is_ok()
-    {
+    let mut copied = false;
+    with_clipboard(|ctx| copied = ctx.set_text(link).is_ok());
+    if copied {
         eprintln!("Approval link copied to the clipboard.");
     }
 }
@@ -715,12 +743,11 @@ pub(crate) fn clear_clipboard_if_it_holds(expected: &str) {
     if !std::io::stdin().is_terminal() {
         return;
     }
-    if let Ok(mut ctx) = Clipboard::new()
-        && let Ok(current) = ctx.get_text()
-        && current == expected
-    {
-        let _ = ctx.clear();
-    }
+    with_clipboard(|ctx| {
+        if ctx.get_text().is_ok_and(|current| current == expected) {
+            let _ = ctx.clear();
+        }
+    });
 }
 
 /// Copies `value` to the clipboard, then waits `timeout_secs` seconds (or until

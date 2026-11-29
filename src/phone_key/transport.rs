@@ -257,23 +257,42 @@ fn request_link_guidance() -> &'static str {
 
 /// The session tip (passlane#94): what the person who just approved
 /// once — no session held, so the next command will re-ask — is told
-/// once per run. The approval screen's timed scope is the way to make
-/// one approval cover the whole window.
-fn timed_session_tip() -> &'static str {
-    "Approve with a timed session to skip re-asking while it lasts."
+/// once per run. The wording follows the holder's approval screen: the
+/// iOS app has the once/timed choice, so its users are told to use it;
+/// the Phase 0 approval page answers once only — no picker — so its
+/// users are pointed at the bridge that needs no approver-side UI
+/// instead (suggesting the picker would point at an option their
+/// screen does not offer).
+fn timed_session_tip(holder: &PeerPin) -> &'static str {
+    match holder.webauthn {
+        Some(_) => {
+            "Tip: 'passlane unlock --session' holds one approval in the session agent, so \
+             commands until it expires do not ask again."
+        }
+        None => "Approve with a timed session to skip re-asking while it lasts.",
+    }
 }
 
 /// The note under a run's second approval (passlane#94): the save after
 /// the unlock, the moment the double-ask is felt. The save itself is
 /// irreducible (every save rotates the KDF seed), so the note names
-/// what a timed approval would have bridged — the unlock, here and for
-/// the commands that follow — and is honest about how far that reaches:
-/// until the window expires or a save rotates the seed, whichever
-/// comes first.
-fn second_approval_note() -> &'static str {
-    "This is the second approval in one command (the save after the unlock). A timed approval \
-     would have bridged the unlock — and bridges the commands that follow, until it expires or a \
-     save rotates the vault's seed."
+/// what would have bridged the unlock — with the same holder-dependent
+/// wording as [`timed_session_tip`] — and is honest about how far the
+/// bridge reaches: until it expires or a save rotates the seed,
+/// whichever comes first.
+fn second_approval_note(holder: &PeerPin) -> &'static str {
+    match holder.webauthn {
+        Some(_) => {
+            "This is the second approval in one command (the save after the unlock). \
+             'passlane unlock --session' would have held the unlock's approval — and holds the \
+             commands that follow, until it expires or a save rotates the vault's seed."
+        }
+        None => {
+            "This is the second approval in one command (the save after the unlock). A timed \
+             approval would have bridged the unlock — and bridges the commands that follow, \
+             until it expires or a save rotates the vault's seed."
+        }
+    }
 }
 
 /// The reuse window an unlock request offers (passlane#94): the
@@ -526,7 +545,7 @@ impl ResponseSource for LinkTransport {
                 && !self.timed_seen.load(std::sync::atomic::Ordering::SeqCst)
                 && !self.session_held.load(std::sync::atomic::Ordering::SeqCst)
             {
-                self.terminal.note(second_approval_note());
+                self.terminal.note(second_approval_note(&self.holder));
             }
             match self.answered_at_the_terminal(request, &emitted) {
                 Ok(answer) => {
@@ -540,10 +559,10 @@ impl ResponseSource for LinkTransport {
                     // holds the answer itself with the requested
                     // duration and the approver's grant both applied.
                     match answer.grant {
-                        AnswerGrant::Timed { seconds } => {
+                        AnswerGrant::Timed { until } => {
                             self.timed_seen.store(true, std::sync::atomic::Ordering::SeqCst);
                             if !crate::session_agent::explicit_hold_pending() {
-                                self.hold_answer(request, &answer, seconds);
+                                self.hold_answer(request, &answer, until);
                             }
                         }
                         AnswerGrant::HeldUntil(_) => {}
@@ -569,7 +588,7 @@ impl ResponseSource for LinkTransport {
                         && !crate::session_agent::explicit_hold_pending()
                         && !self.tip_shown.swap(true, std::sync::atomic::Ordering::SeqCst)
                     {
-                        self.terminal.note(timed_session_tip());
+                        self.terminal.note(timed_session_tip(&self.holder));
                     }
                     Ok(answer)
                 }
@@ -646,19 +665,28 @@ impl LinkTransport {
 
     /// A timed-scoped approval's hold (passlane#94): the approver chose
     /// the window on the approval screen, so the answer is deposited for
-    /// exactly what they granted — no question asked, the choice was
-    /// theirs. The boundaries the deposit-offer checks do not apply: an
-    /// approver who granted a timed scope from a request whose CLI could
-    /// not hold it still gets their answer used (this command proceeds
-    /// either way) and a warning naming what is missing — the vault is
-    /// already open, the hold was the approver's wish, not this
-    /// command's requirement.
-    fn hold_answer(&self, request: &PhoneRequest, answer: &Answer, seconds: u32) {
+    /// exactly what remains of it — the verifier's deadline, not a
+    /// fresh window from deposit time — and no question is asked, the
+    /// choice was theirs. A grant whose window has already passed is
+    /// not deposited at all. The boundaries the deposit-offer checks do
+    /// not apply: an approver who granted a timed scope from a request
+    /// whose CLI could not hold it still gets their answer used (this
+    /// command proceeds either way) and a warning naming what is
+    /// missing — the vault is already open, the hold was the
+    /// approver's wish, not this command's requirement.
+    fn hold_answer(&self, request: &PhoneRequest, answer: &Answer, until: u64) {
+        let remaining = until.saturating_sub(crate::approvals::now_secs());
+        if remaining == 0 {
+            self.terminal
+                .note("Warning: the approval was not held: its reuse window has passed.");
+            return;
+        }
         // Zeroized: same as the deposit-offer's copy — the phone's
         // unlock factor in the clear, on its way to the agent's own
         // zeroizing buffers.
         let answer_hex = Zeroizing::new(passlane_approval::encoding::hex_encode(&answer.response));
-        self.deposit_answer(request, &answer_hex, seconds);
+        let secs = remaining.min(u32::MAX as u64) as u32;
+        self.deposit_answer(request, &answer_hex, secs);
     }
 
     /// Deposit the answer and report the outcome as a note: held until
@@ -788,7 +816,7 @@ impl LinkTransport {
             });
         match verified {
             Ok(verified) => match verified.outcome {
-                ApproveOutcome::Allowed { .. } => {
+                ApproveOutcome::Allowed { until, .. } => {
                     // verify_response refuses a challenge request
                     // approved without an answer, so this is Some.
                     let Some((response, scope)) = handed.into_inner() else {
@@ -800,12 +828,13 @@ impl LinkTransport {
                         response,
                         origin: AnswerOrigin::LinkTransport,
                         // The approver's chosen reuse window travels with
-                        // the answer: nothing downstream may hold it
-                        // longer (passlane#94).
+                        // the answer, as the verifier's own deadline for
+                        // the grant — nothing downstream may hold the
+                        // answer past it (passlane#94).
                         grant: match scope {
                             passlane_approval::message::Scope::Once => AnswerGrant::Once,
-                            passlane_approval::message::Scope::Timed { seconds } => {
-                                AnswerGrant::Timed { seconds }
+                            passlane_approval::message::Scope::Timed { .. } => {
+                                AnswerGrant::Timed { until }
                             }
                         },
                     })
@@ -1642,7 +1671,7 @@ pub(crate) mod tests {
             );
         }
         assert!(
-            notes[2].contains("Approve with a timed session"),
+            notes[2].contains("unlock --session' holds one approval"),
             "the completion tip: {notes:?}"
         );
         // The refusals spent nothing: one request, consumed by the one
@@ -1817,9 +1846,27 @@ pub(crate) mod tests {
         assert!(looks_like_request_link("  https://example/x.html#a\n"));
     }
 
+    /// The session lesson is worded for the holder's approval screen
+    /// (passlane#94, review round 3): the app's screen has the
+    /// once/timed choice, the Phase 0 page does not — its users are
+    /// pointed at `unlock --session` instead, so neither is told to use
+    /// an option their screen does not offer.
     #[test]
-    fn nothing_else_is_recognized_as_a_request_link() {
-        // A response envelope is base64url — no ':', '/' or '.' in the
+    fn the_tip_and_note_follow_the_holders_approval_screen() {
+        let (mut app_pin, _page, _passkey) = mock_page();
+        app_pin.webauthn = None;
+        let page_pin = mock_page().0;
+        assert_eq!(
+            timed_session_tip(&app_pin),
+            "Approve with a timed session to skip re-asking while it lasts."
+        );
+        assert!(second_approval_note(&app_pin).contains("A timed approval would have bridged"));
+        assert!(timed_session_tip(&page_pin).contains("'passlane unlock --session' holds"));
+        assert!(second_approval_note(&page_pin).contains("'passlane unlock --session' would"));
+    }
+
+    #[test]
+    fn nothing_else_is_recognized_as_a_request_link() {        // A response envelope is base64url — no ':', '/' or '.' in the
         // alphabet — so neither marker can appear in one.
         for not_a_link in [
             "UExBUA",
@@ -1935,7 +1982,7 @@ pub(crate) mod tests {
         assert!(notes[0].contains("do not ask the phone again"), "{notes:?}");
         // ... and no tip: a session is live, suggesting one would nag.
         assert!(
-            !notes.iter().any(|n| n.contains("Approve with a timed session")),
+            !notes.iter().any(|n| n.contains("holds one approval in the session agent")),
             "{notes:?}"
         );
 
@@ -1971,7 +2018,7 @@ pub(crate) mod tests {
             "the warning names it: {notes:?}"
         );
         assert!(
-            !notes.iter().any(|n| n.contains("Approve with a timed session")),
+            !notes.iter().any(|n| n.contains("holds one approval in the session agent")),
             "no tip: the timed scope was tried, not missed: {notes:?}"
         );
     }
@@ -1989,8 +2036,9 @@ pub(crate) mod tests {
         rig.ask(Operation::Unlock).unwrap();
         let notes = rig.terminal().notes();
         assert!(
-            notes.iter().any(|n| n == "Approve with a timed session to skip re-asking while it \
-                                    lasts."),
+            notes.iter().any(|n| n == "Tip: 'passlane unlock --session' holds one approval in \
+                                    the session agent, so commands until it expires do not ask \
+                                    again."),
             "the tip appears: {notes:?}"
         );
 
@@ -2001,7 +2049,7 @@ pub(crate) mod tests {
         assert_eq!(
             notes
                 .iter()
-                .filter(|n| n.contains("Approve with a timed session"))
+                .filter(|n| n.contains("unlock --session' holds one approval"))
                 .count(),
             1,
             "one tip per run: {notes:?}"
@@ -2019,7 +2067,7 @@ pub(crate) mod tests {
         assert_eq!(rig.terminal().confirmations(), 1, "the offer was made");
         let notes = rig.terminal().notes();
         assert!(
-            notes.iter().any(|n| n.contains("Approve with a timed session")),
+            notes.iter().any(|n| n.contains("unlock --session' holds one approval")),
             "nothing held, so the tip appears: {notes:?}"
         );
     }
@@ -2034,7 +2082,7 @@ pub(crate) mod tests {
         assert_eq!(notes.len(), 1, "the held-until notice, nothing else: {notes:?}");
         assert!(notes[0].contains("Held until"), "{notes:?}");
         assert!(
-            !notes.iter().any(|n| n.contains("Approve with a timed session")),
+            !notes.iter().any(|n| n.contains("holds one approval in the session agent")),
             "a session is live: no tip: {notes:?}"
         );
     }
@@ -2096,7 +2144,7 @@ pub(crate) mod tests {
             "the note names the moment: {notes:?}"
         );
         assert!(
-            notes.iter().any(|n| n.contains("would have bridged the unlock")),
+            notes.iter().any(|n| n.contains("would have held the unlock's approval")),
             "it says what a timed approval bridges: {notes:?}"
         );
     }
@@ -2136,7 +2184,7 @@ pub(crate) mod tests {
         // The tip appears (the save's answer held nothing) — the next
         // unlock is what a timed approval would spare.
         assert!(
-            notes.iter().any(|n| n.contains("Approve with a timed session")),
+            notes.iter().any(|n| n.contains("unlock --session' holds one approval")),
             "nothing held after the save: {notes:?}"
         );
     }
@@ -2182,7 +2230,7 @@ pub(crate) mod tests {
             "the save was the first ask of this run: {notes:?}"
         );
         assert!(
-            notes.iter().any(|n| n.contains("Approve with a timed session")),
+            notes.iter().any(|n| n.contains("unlock --session' holds one approval")),
             "the save rotated the seed: the next unlock re-asks: {notes:?}"
         );
     }
