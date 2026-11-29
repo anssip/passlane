@@ -37,6 +37,13 @@ enum Held {
 /// the vault alongside the password, so the session really covers repeated
 /// use — otherwise every command would have to ask the phone again.
 ///
+/// The answer's granted scope bounds the hold (passlane#94): an approval
+/// the approver gave for a 60-second window is not silently stretched to
+/// this command's `--session` duration — the hold is capped at what they
+/// chose. A once-scoped approval granted no window at all, and holding
+/// it for the requested duration is this command's own documented act
+/// (`unlock --session` has always meant exactly that).
+///
 /// `opened_with` yields the answer this process obtained for the vault's
 /// current seed; `hold` hands (vault, challenge, answer, scope) to the
 /// agent.
@@ -54,7 +61,12 @@ fn hold_phone_answer(
         return Held::NoAnswer;
     };
     // The wire carries a u32; the agent enforces its own, lower, cap.
-    let seconds = secs.min(u32::MAX as u64) as u32;
+    // A timed grant is the approver's chosen window: never held longer.
+    let seconds = match answer.scope {
+        Scope::Once => secs,
+        Scope::Timed { seconds } => secs.min(seconds as u64),
+    }
+    .min(u32::MAX as u64) as u32;
     match hold(
         &config.name,
         &request.challenge_hex(),
@@ -188,6 +200,7 @@ mod tests {
             Answer {
                 response: Zeroizing::new(vec![7; 20]),
                 origin: crate::phone_key::AnswerOrigin::LinkTransport,
+                scope: Scope::Once,
             },
         )
     }
@@ -218,6 +231,41 @@ mod tests {
             },
         );
         assert_eq!(held, Held::Until(1_900));
+    }
+
+    /// A timed grant is the approver's chosen window (passlane#94): the
+    /// hold never outlives it, however long `--session` asked for. A
+    /// once-scoped approval granted no window, so the requested duration
+    /// stands — that extension has always been what `unlock --session`
+    /// means.
+    #[test]
+    fn a_timed_grant_caps_the_hold_at_the_approvers_window() {
+        let mut granted = opened();
+        granted.1.scope = Scope::Timed { seconds: 60 };
+        let held = hold_phone_answer(
+            &config(true),
+            3600,
+            || Some(granted),
+            |_, _, _, scope| {
+                assert_eq!(scope, Scope::Timed { seconds: 60 });
+                Ok(1_060)
+            },
+        );
+        assert_eq!(held, Held::Until(1_060));
+
+        // A window longer than the request is no constraint at all.
+        let mut granted = opened();
+        granted.1.scope = Scope::Timed { seconds: 7200 };
+        let held = hold_phone_answer(
+            &config(true),
+            3600,
+            || Some(granted),
+            |_, _, _, scope| {
+                assert_eq!(scope, Scope::Timed { seconds: 3600 });
+                Ok(3_600)
+            },
+        );
+        assert_eq!(held, Held::Until(3_600));
     }
 
     #[test]

@@ -120,6 +120,14 @@ pub(crate) enum AnswerOrigin {
 pub(crate) struct Answer {
     pub response: Zeroizing<Vec<u8>>,
     pub origin: AnswerOrigin,
+    /// The reuse scope the approver granted on the approval that
+    /// produced this answer (passlane#94): a timed window is the
+    /// approver's chosen bound, and nothing downstream may hold the
+    /// answer longer than it. `Once` for answers that did not come
+    /// from a freshly granted approval (a held session served it, or
+    /// it arrived from elsewhere) — their reuse is governed where they
+    /// are held.
+    pub scope: passlane_approval::message::Scope,
 }
 
 /// How answers reach this process. The real one is the link transport
@@ -149,6 +157,7 @@ impl ResponseSource for FixedAnswer {
             Ok(Answer {
                 response: self.answer.clone(),
                 origin: AnswerOrigin::LinkTransport,
+                scope: passlane_approval::message::Scope::Once,
             })
         } else {
             Err(ResponseError::Unavailable(format!(
@@ -259,6 +268,7 @@ impl ResponseSource for HeldAnswer {
             return Ok(Answer {
                 response: self.answer.clone(),
                 origin: AnswerOrigin::SessionAgent,
+                scope: passlane_approval::message::Scope::Once,
             });
         }
         self.transport.respond(request)
@@ -518,6 +528,7 @@ pub(crate) mod tests {
             Ok(Answer {
                 response: Zeroizing::new(hmac_sha1(&self.secret, &request.challenge).to_vec()),
                 origin: self.origin,
+                scope: passlane_approval::message::Scope::Once,
             })
         }
     }

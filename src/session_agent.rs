@@ -699,14 +699,10 @@ fn note_phone_answer_backing() {
 
 /// The answer a live session holds for a phone-held key (passlane#53):
 /// exactly this vault and challenge (lower-case hex), consumed when the
-/// session is single-use — and `Some(expiry)` when a timed session
-/// keeps holding it after the fetch. `None` when the agent is absent or
-/// holds nothing for that challenge — a vault that was saved since has
-/// a new seed, and answers for the old one are not answers for it.
-pub fn try_challenge_response(
-    vault: &str,
-    challenge_hex: &str,
-) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
+/// session is single-use. `None` when the agent is absent or holds
+/// nothing for that challenge — a vault that was saved since has a new
+/// seed, and answers for the old one are not answers for it.
+pub fn try_challenge_response(vault: &str, challenge_hex: &str) -> Option<Zeroizing<Vec<u8>>> {
     let mut client = try_connect()?;
     match client.get_challenge_response(vault, challenge_hex) {
         Ok((response, expiry)) => {
@@ -731,7 +727,7 @@ pub fn try_challenge_response(
                 );
                 return None;
             }
-            Some((Zeroizing::new(bytes), expiry))
+            Some(Zeroizing::new(bytes))
         }
         Err(AgentError::Server {
             code: ErrorCode::NotFound,
@@ -745,6 +741,29 @@ pub fn try_challenge_response(
             None
         }
     }
+}
+
+/// Whether a live session-agent session still holds a phone answer for
+/// the vault — asked **without consuming anything**, from the
+/// secret-free session listing (the tip and the second-approval note's
+/// liveness gate, passlane#94): timed sessions until they expire,
+/// single-use ones until something takes them. An absent agent holds
+/// nothing, and an unusable one is treated the same way — its sessions
+/// could not serve a command either. Never warns: this is a UX gate,
+/// not a decision.
+pub fn holds_phone_answer(vault: &str) -> bool {
+    let Ok(mut client) = connect_result() else {
+        return false;
+    };
+    let Ok(sessions) = client.list_sessions() else {
+        return false;
+    };
+    let now = now_secs();
+    sessions.into_iter().any(|session| {
+        session.vault == vault
+            && matches!(session.grant, GrantInfo::ChallengeResponse)
+            && session.expires_at.is_none_or(|expiry| expiry > now)
+    })
 }
 
 /// Hold a phone-held key's answer in the agent (memory only) for one
@@ -815,12 +834,12 @@ pub(crate) fn deposit_answer_session(
 pub(crate) struct AgentAnswerStore;
 
 impl crate::phone_key::transport::AnswerStore for AgentAnswerStore {
-    fn take(
-        &self,
-        vault: &str,
-        challenge_hex: &str,
-    ) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
+    fn take(&self, vault: &str, challenge_hex: &str) -> Option<Zeroizing<Vec<u8>>> {
         try_challenge_response(vault, challenge_hex)
+    }
+
+    fn holds_session(&self, vault: &str) -> bool {
+        holds_phone_answer(vault)
     }
 
     fn is_running(&self) -> bool {
