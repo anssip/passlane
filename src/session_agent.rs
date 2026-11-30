@@ -1843,9 +1843,12 @@ mod tests {
     /// runs with only the process-start replaced by an in-process
     /// server. The caller must hold `ENV_MUTEX` — the real-spawn tests
     /// below expect the real spawn, and this changes what
-    /// `connect_or_start` does process-wide.
+    /// `connect_or_start` does process-wide. Unix-only, like the
+    /// in-process server it installs.
+    #[cfg(unix)]
     struct SpawnDouble;
 
+    #[cfg(unix)]
     impl SpawnDouble {
         fn install() -> Self {
             fn serve_step(plan: &AutostartPlan) -> Result<(), String> {
@@ -1856,6 +1859,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for SpawnDouble {
         fn drop(&mut self) {
             *SPAWN_DOUBLE.lock().unwrap() = None;
