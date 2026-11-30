@@ -286,13 +286,27 @@ the moment it is pasted (or deposited by `approve --response`). See
 An idle agent holds no secrets — memory-only, empty until a human
 approves — so a command that needs one can start it itself
 (passlane#77). `session_agent::connect_or_start` runs wherever the CLI
-is otherwise about to fail with "the session agent is not running":
+is otherwise about to fail with "the session agent is not running",
+or, on one path, about to drop an approval the approver asked to hold:
 
 - **`unlock --session`** — the headline case;
 - **`approve --response`** when the answer is destined for the agent
   (the no-terminal deposit flow);
 - an **accepted deposit-offer** (above) — the started agent is what the
-  answer is held in.
+  answer is held in;
+- the **interactive hold of a timed-scoped approval** (passlane#96) —
+  the fourth deposit path. The approver granted the window on the
+  approval screen, so the pasted answer is held for what remains of it,
+  no question asked. What remains is measured when the deposit starts;
+  the session's own clock begins when the agent accepts it, so the end
+  can sit past the deadline by however long the deposit took —
+  milliseconds from an agent that is already running, and more when
+  one has to be started: the spawn, its accept wait, and the session
+  request each add theirs — and the "Held until" the run prints is the
+  agent's own expiry, never a guess. Nothing fails without an agent —
+  the vault is already open — but the hold would be dropped with a
+  warning whose "then try again" races the answer's reuse window; the
+  started agent is what keeps it instead.
 
 How it starts the daemon:
 

@@ -128,8 +128,11 @@ pub(crate) fn not_running_error() -> Error {
 /// Connect to the agent, starting one when none is running and that is
 /// allowed (passlane#77). Used wherever the CLI is otherwise about to
 /// fail with "the session agent is not running": `unlock --session`, the
-/// no-terminal deposit flow of `approve --response`, and an accepted
-/// deposit-offer.
+/// no-terminal deposit flow of `approve --response`, an accepted
+/// deposit-offer, and the interactive hold of a timed-scoped approval
+/// (passlane#96) — there the command itself does not fail, but the hold
+/// would be dropped with a warning whose "then try again" races the
+/// answer's reuse window, so an agent is started instead.
 ///
 /// The boundaries that make auto-start safe:
 ///
@@ -152,8 +155,36 @@ pub(crate) fn not_running_error() -> Error {
 ///
 /// A live agent short-circuits everything: it is connected and returned.
 pub fn connect_or_start(needed_session_secs: u64) -> Result<AgentClient, Error> {
-    connect_or_start_with(needed_session_secs, &spawn_agent_detached)
+    connect_or_start_with(needed_session_secs, spawn_step())
 }
+
+/// The spawn step [`connect_or_start`] runs: the real detached spawn,
+/// with tests able to stand an in-process server in its place
+/// (`SPAWN_DOUBLE`, passlane#96) so the production deposit chain runs
+/// with only the process-start replaced. Discovery, the boundaries, and
+/// the accept-poll stay production code either way.
+#[cfg(not(test))]
+fn spawn_step() -> &'static (dyn Fn(&AutostartPlan) -> Result<(), String> + Sync) {
+    &spawn_agent_detached
+}
+
+#[cfg(test)]
+fn spawn_step() -> &'static (dyn Fn(&AutostartPlan) -> Result<(), String> + Sync) {
+    SPAWN_DOUBLE
+        .lock()
+        .unwrap()
+        .unwrap_or(&spawn_agent_detached)
+}
+
+/// The test double standing in for the spawned daemon while
+/// [`connect_or_start`] runs (passlane#96): installing one requires
+/// `ENV_MUTEX` in the tests below — the real-spawn tests expect the
+/// real spawn, and this changes what `connect_or_start` does
+/// process-wide. Restored on drop.
+#[cfg(test)]
+static SPAWN_DOUBLE: std::sync::Mutex<
+    Option<&'static (dyn Fn(&AutostartPlan) -> Result<(), String> + Sync)>,
+> = std::sync::Mutex::new(None);
 
 /// What [`connect_or_start_with`] decided to launch.
 #[derive(Clone)]
@@ -817,21 +848,38 @@ pub fn create_challenge_response_session(
 /// Hold a phone-held key's freshly pasted answer in the agent so it
 /// outlives the command that asked for it — the deposit-offer
 /// (passlane#77) for `DEPOSIT_SESSION_SECS`, or a timed-scoped approval
-/// for the window the approver granted (passlane#94). Starts an agent
-/// when none is running and auto-start is allowed — the offer is only
-/// made when that could succeed, and an approver granting a timed scope
-/// chose the hold — and holds the answer for `secs`. An agent whose cap
-/// is below that refuses the session (the agent's cap rules are obeyed,
-/// never bent) and the caller reports it as a warning: the vault is
-/// already open, the deposit was an offer, not a requirement. Returns
-/// the session's expiry (unix seconds).
+/// for the window the approver granted (passlane#94, held on the
+/// interactive path since passlane#96). Starts an agent when none is
+/// running and auto-start is allowed — the offer is only made when that
+/// could succeed, and an approver granting a timed scope chose the hold
+/// — and holds the answer for `secs`. An agent whose cap is below that
+/// refuses the session (the agent's cap rules are obeyed, never bent)
+/// and the caller reports it as a warning: the vault is already open,
+/// the deposit was an offer, not a requirement. Returns the session's
+/// expiry (unix seconds).
 pub(crate) fn deposit_answer_session(
     vault: &str,
     challenge_hex: &str,
     response_hex: &str,
     secs: u32,
 ) -> Result<u64, Error> {
-    let mut client = connect_or_start(secs as u64)?;
+    deposit_answer_session_with(vault, challenge_hex, response_hex, secs, &connect_or_start)
+}
+
+/// [`deposit_answer_session`] with the connect step injected, so the
+/// interactive hold's auto-start is testable against an in-process
+/// server with a spawn double (passlane#96), exactly as #77's tests
+/// double [`connect_or_start`]: the deposit body — the session, its
+/// scope, the cap-refusal mapping — is the production one; only how the
+/// agent is reached (or refused) is injected.
+pub(crate) fn deposit_answer_session_with(
+    vault: &str,
+    challenge_hex: &str,
+    response_hex: &str,
+    secs: u32,
+    connect: &dyn Fn(u64) -> Result<AgentClient, Error>,
+) -> Result<u64, Error> {
+    let mut client = connect(secs as u64)?;
     let grant = GrantSpec::ChallengeResponse {
         challenge: SecretString::new(challenge_hex),
         response: SecretString::new(response_hex),
@@ -1790,6 +1838,41 @@ mod tests {
         }
     }
 
+    /// [`connect_or_start`] with the spawn doubled for as long as this
+    /// lives (passlane#96, review): the production deposit chain then
+    /// runs with only the process-start replaced by an in-process
+    /// server. The caller must hold `ENV_MUTEX` — the real-spawn tests
+    /// below expect the real spawn, and this changes what
+    /// `connect_or_start` does process-wide. Unix-only, like the
+    /// in-process server it installs. `delay` is served before the
+    /// socket binds — the time a real spawn takes to get there — so a
+    /// test can show the session's clock starting at the accept, not
+    /// at the deposit's start.
+    #[cfg(unix)]
+    struct SpawnDouble;
+
+    #[cfg(unix)]
+    impl SpawnDouble {
+        fn install_with_delay(delay: Duration) -> Self {
+            let spawn: &'static (dyn Fn(&AutostartPlan) -> Result<(), String> + Sync) =
+                Box::leak(Box::new(move |plan: &AutostartPlan| {
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    serve_like_the_daemon(plan).map(|_| ())
+                }));
+            *SPAWN_DOUBLE.lock().unwrap() = Some(spawn);
+            SpawnDouble
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for SpawnDouble {
+        fn drop(&mut self) {
+            *SPAWN_DOUBLE.lock().unwrap() = None;
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_spawned_cap_accommodates_the_request_within_the_hard_cap() {
@@ -1874,6 +1957,187 @@ mod tests {
                 Scope::Timed { seconds: 300 },
             )
             .unwrap();
+    }
+
+    /// The interactive hold's deposit (passlane#96): no agent running,
+    /// one allowed to start — the deposit starts it (the spawn doubled
+    /// by an in-process server, as the auto-start tests double it), the
+    /// session lands in the agent that was started for the granted
+    /// window, and the spawned agent's cap accommodates it, floored at
+    /// the default cap like every auto-start.
+    #[cfg(unix)]
+    #[test]
+    fn the_timed_holds_deposit_with_no_agent_starts_one_and_lands() {
+        let _guard = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let defaults = DefaultSocketDir::new();
+        let plans = Mutex::new(Vec::new());
+        let challenge = "ab".repeat(32);
+        let answer = "07".repeat(20);
+        let until = deposit_answer_session_with(
+            "work",
+            &challenge,
+            &answer,
+            900,
+            &|needed| {
+                connect_or_start_with(needed, &|plan| {
+                    plans.lock().unwrap().push(plan.clone());
+                    serve_like_the_daemon(plan).map(|_| ())
+                })
+            },
+        )
+        .unwrap();
+        // The session really landed in the agent the double started,
+        // with the expiry the deposit reported.
+        let mut client = AgentClient::connect(&defaults.socket()).unwrap();
+        let (held, expiry) = client.get_challenge_response("work", &challenge).unwrap();
+        assert_eq!(held.as_str(), answer);
+        assert_eq!(expiry, Some(until));
+        assert!(
+            until > now_secs() && until <= now_secs() + 900,
+            "held for the granted window: {until}"
+        );
+        let plans = plans.into_inner().unwrap();
+        assert_eq!(plans.len(), 1, "exactly one spawn");
+        assert_eq!(plans[0].socket, defaults.socket());
+        assert_eq!(
+            plans[0].max_session_secs, 3600,
+            "the requested window shaped the spawned agent's cap"
+        );
+    }
+
+    /// The refusals the interactive hold's deposit meets (passlane#96):
+    /// a socket named by `PASSLANE_AGENT_SOCK` that nothing serves, a
+    /// missing binary, an opted-out environment. Nothing is spawned, and
+    /// each refusal is exactly today's error — the warning the CLI shows
+    /// under "the approval was not held" stays as it was.
+    #[cfg(unix)]
+    #[test]
+    fn the_timed_holds_deposit_refusals_keep_todays_errors() {
+        let _guard = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let challenge = "ab".repeat(32);
+        let answer = "07".repeat(20);
+        let never_spawn = &|plan: &AutostartPlan| -> Result<(), String> {
+            panic!("a refusal must spawn nothing: {plan}")
+        };
+        // A dead socket named by PASSLANE_AGENT_SOCK: the
+        // configured-socket error, never a silent fallback (passlane#65).
+        let dir = tempfile::tempdir().unwrap();
+        let named = EnvVar::set(SOCKET_ENV, dir.path().join("named.sock"));
+        let err = deposit_answer_session_with(
+            "work",
+            &challenge,
+            &answer,
+            900,
+            &|needed| connect_or_start_with(needed, never_spawn),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("unset PASSLANE_AGENT_SOCK"),
+            "the configured-socket error: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("named.sock"),
+            "it names the dead socket: {}",
+            err.message
+        );
+        drop(named);
+
+        // The opt-out and the missing binary: today's not-running
+        // message, verbatim.
+        let _defaults = DefaultSocketDir::new();
+        let opt_out = EnvVar::set(AUTOSTART_ENV, "0");
+        let err = deposit_answer_session_with(
+            "work",
+            &challenge,
+            &answer,
+            900,
+            &|needed| connect_or_start_with(needed, never_spawn),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            not_running_error().message,
+            "PASSLANE_AGENT_AUTOSTART=0 keeps today's message"
+        );
+        drop(opt_out);
+
+        let _bin = EnvVar::set(AGENT_BIN_ENV, "/nonexistent/passlane-agent-stub");
+        let err = deposit_answer_session_with(
+            "work",
+            &challenge,
+            &answer,
+            900,
+            &|needed| connect_or_start_with(needed, never_spawn),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            not_running_error().message,
+            "a missing binary keeps today's message"
+        );
+    }
+
+    /// The production wiring itself, only the spawn doubled (passlane#96,
+    /// review): the store the transport holds in production —
+    /// `AgentAnswerStore` — depositing through `deposit_answer_session`
+    /// and the real `connect_or_start`, whose spawn is an in-process
+    /// server. A regression anywhere in that chain — the store's
+    /// deposit, the connect choice, the auto-start — fails here, where
+    /// the transport-level tests inject the store (their unit boundary)
+    /// and cannot.
+    #[cfg(unix)]
+    #[test]
+    fn the_production_deposit_chain_runs_with_only_the_spawn_doubled() {
+        use crate::phone_key::transport::AnswerStore;
+        let _guard = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _defaults = DefaultSocketDir::new();
+        // The double takes a second to serve — the spawn's real-world
+        // cost — so the expiry contract shows itself below: the window
+        // is the agent's own 900 s from the accept, not 900 s from the
+        // deposit's start (floor arithmetic makes the second visible:
+        // the agent's clock is at least a second past the deposit's).
+        let _double = SpawnDouble::install_with_delay(Duration::from_secs(1));
+        let challenge = "ab".repeat(32);
+        let answer = "07".repeat(20);
+        let expected = [7u8; 20];
+        let start = now_secs();
+        let until = AnswerStore::deposit(&AgentAnswerStore, "work", &challenge, &answer, 900)
+            .expect("the production store's deposit starts an agent");
+        let finished = now_secs();
+        // The deposit's session really landed — read back through the
+        // production store, which finds the agent the double started.
+        let (held, expiry) = AnswerStore::take(&AgentAnswerStore, "work", &challenge)
+            .expect("the store serves what it landed");
+        assert_eq!(held.as_slice(), expected.as_slice());
+        assert_eq!(expiry, Some(until));
+        assert!(
+            AnswerStore::is_running(&AgentAnswerStore),
+            "the store sees the agent the deposit started"
+        );
+        reset_phone_answer_backing();
+        // The expiry contract, two-sided: the session's clock starts at
+        // the agent's accept — the delayed double shows that, a second
+        // after the deposit began — and the agent grants exactly the
+        // window it was asked for from that clock, so the end never
+        // runs past the deposit's finish by more than the window. The
+        // deposit's own duration (spawn, accept, request) shifts where
+        // the window starts, never how long it lasts.
+        assert!(
+            until >= start + 900 + 1,
+            "the session's clock starts at the agent's accept, a second after the deposit \
+             began: {until}"
+        );
+        assert!(
+            until <= finished + 900,
+            "the agent grants the window it was asked for, from its own clock: {until}"
+        );
     }
 
     #[cfg(unix)]

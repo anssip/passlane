@@ -162,7 +162,23 @@ keeps only what remains of the window (the work between the paste and
 the deposit cannot stretch it), a grant whose window has passed is not
 held at all, and an answer a live session already holds is not
 re-deposited. `passlane unlock --session` reports the phone answer's
-own expiry when it is shorter than the password session's.
+own expiry when it is shorter than the password session's. One edge
+remains by design: the remaining window is measured when the deposit
+starts, and the agent's session clock begins when the agent accepts
+the session — so the end can sit past the deadline by the deposit's
+own duration: milliseconds from an agent that is already running, and
+more when the hold has to start one — the spawn, its accept wait, and
+the session request each add theirs (passlane#96). The "Held until"
+the run prints is the agent's own expiry, which is the truth of when
+the answer stops being served.
+
+With no agent running, the hold starts one — the approver chose the
+window, which is exactly what an empty, memory-only daemon is for
+([session-agent.md](session-agent.md): the fourth auto-start path,
+passlane#96). A socket named by `PASSLANE_AGENT_SOCK` that nothing
+serves, a missing `passlane-agent` binary, or an opted-out environment
+keeps the hold's warning instead: the vault is already open, but the
+answer dies with this command.
 
 The deposit-offer (see [session-agent.md](session-agent.md)) remains
 the once-scoped approval's way in: the CLI's own question, asked after
