@@ -165,10 +165,12 @@ re-deposited. `passlane unlock --session` reports the phone answer's
 own expiry when it is shorter than the password session's. One edge
 remains by design: the remaining window is measured when the deposit
 starts, and the agent's session clock begins when the agent accepts
-the session — so a hold that first starts an agent (passlane#96) can
-end a couple of seconds past the deadline. The "Held until" the run
-prints is the agent's own expiry, which is the truth of when the
-answer stops being served.
+the session — so the end can sit past the deadline by the deposit's
+connect time: milliseconds from an agent that is already running, up
+to the accept wait plus the session request's timeout when the hold
+had to start one (passlane#96). The "Held until" the run prints is
+the agent's own expiry, which is the truth of when the answer stops
+being served.
 
 With no agent running, the hold starts one — the approver chose the
 window, which is exactly what an empty, memory-only daemon is for

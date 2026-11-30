@@ -1844,17 +1844,24 @@ mod tests {
     /// server. The caller must hold `ENV_MUTEX` — the real-spawn tests
     /// below expect the real spawn, and this changes what
     /// `connect_or_start` does process-wide. Unix-only, like the
-    /// in-process server it installs.
+    /// in-process server it installs. `delay` is served before the
+    /// socket binds — the time a real spawn takes to get there — so a
+    /// test can show the session's clock starting at the accept, not
+    /// at the deposit's start.
     #[cfg(unix)]
     struct SpawnDouble;
 
     #[cfg(unix)]
     impl SpawnDouble {
-        fn install() -> Self {
-            fn serve_step(plan: &AutostartPlan) -> Result<(), String> {
-                serve_like_the_daemon(plan).map(|_| ())
-            }
-            *SPAWN_DOUBLE.lock().unwrap() = Some(&serve_step);
+        fn install_with_delay(delay: Duration) -> Self {
+            let spawn: &'static (dyn Fn(&AutostartPlan) -> Result<(), String> + Sync) =
+                Box::leak(Box::new(move |plan: &AutostartPlan| {
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    serve_like_the_daemon(plan).map(|_| ())
+                }));
+            *SPAWN_DOUBLE.lock().unwrap() = Some(spawn);
             SpawnDouble
         }
     }
@@ -2091,10 +2098,16 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _defaults = DefaultSocketDir::new();
-        let _double = SpawnDouble::install();
+        // The double takes a second to serve — the spawn's real-world
+        // cost — so the expiry contract shows itself below: the window
+        // is the agent's own 900 s from the accept, not 900 s from the
+        // deposit's start (floor arithmetic makes the second visible:
+        // the agent's clock is at least a second past the deposit's).
+        let _double = SpawnDouble::install_with_delay(Duration::from_secs(1));
         let challenge = "ab".repeat(32);
         let answer = "07".repeat(20);
         let expected = [7u8; 20];
+        let start = now_secs();
         let until = AnswerStore::deposit(&AgentAnswerStore, "work", &challenge, &answer, 900)
             .expect("the production store's deposit starts an agent");
         // The deposit's session really landed — read back through the
@@ -2108,12 +2121,23 @@ mod tests {
             "the store sees the agent the deposit started"
         );
         reset_phone_answer_backing();
-        // The session ends within the granted window plus the
-        // accept-poll budget — the bounded overshoot the docs state.
-        assert!(until > now_secs(), "the session is live: {until}");
+        // The expiry contract: the full window, measured from the agent's
+        // accept, and no more than the deposit's waits past it — the
+        // accept wait bounds the poll for a spawned agent's socket, the
+        // request timeout bounds the session request itself; together
+        // they bound how far past the window the end can sit (the docs'
+        // "the deposit's connect time", not a startup-only bound).
         assert!(
-            until <= now_secs() + 900 + AUTOSTART_ACCEPT_BUDGET.as_secs(),
-            "window plus accept budget bounds the end: {until}"
+            until >= start + 900 + 1,
+            "the session's clock starts at the agent's accept, a second after the deposit \
+             began: {until}"
+        );
+        assert!(
+            until <= start
+                + 900
+                + AUTOSTART_ACCEPT_BUDGET.as_secs()
+                + passlane_agent::client::REQUEST_TIMEOUT.as_secs(),
+            "the window plus the deposit's waits bounds the end: {until}"
         );
     }
 
