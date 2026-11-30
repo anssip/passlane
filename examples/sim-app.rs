@@ -14,6 +14,11 @@
 //! # demands the recovery sheet first: the secret is printed once, and
 //! # --scan-back acknowledges that a copy exists outside the screen.
 //! cargo run --example sim-app -- answer '<approve.html#… link>' --state sim.json [--scan-back]
+//!
+//! # The approval screen's timed choice (passlane#94): answer with a
+//! # reusable window instead of once — the CLI holds the answer as a
+//! # session for exactly this many seconds.
+//! cargo run --example sim-app -- answer '<approve.html#… link>' --timed 900 --state sim.json
 //! ```
 //!
 //! State (`--state`, default `.sim-app-state.json` in the cwd): the
@@ -42,29 +47,41 @@ fn main() {
     let mut link = None;
     let mut state_path = PathBuf::from(".sim-app-state.json");
     let mut scan_back = false;
+    // The approval screen's timed choice (passlane#94): the granted
+    // reuse window, in seconds. `None` approves once, as ever.
+    let mut timed_secs = None;
     let mut rest = args.into_iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "pair" | "answer" => command = Some(arg),
             "--state" => state_path = PathBuf::from(rest.next().expect("--state needs a path")),
             "--scan-back" => scan_back = true,
+            "--timed" => {
+                timed_secs = Some(
+                    rest.next()
+                        .expect("--timed needs a number of seconds")
+                        .parse::<u32>()
+                        .expect("--timed needs a number of seconds"),
+                )
+            }
             other => link = Some(other.to_string()),
         }
     }
     let (Some(command), Some(link)) = (command, link) else {
         eprintln!(
-            "usage: sim-app pair|answer <link> [--state <file>] [--scan-back]\n\n\
+            "usage: sim-app pair|answer <link> [--state <file>] [--scan-back] [--timed <secs>]\n\n\
              pair   <pair.html#s=…&e=… link>   pair with the CLI that printed it\n\
              answer <approve.html#… link>     answer an approval request\n\
              --state <file>  state file (default .sim-app-state.json)\n\
-             --scan-back     the recovery sheet was printed and read back from a copy"
+             --scan-back     the recovery sheet was printed and read back from a copy\n\
+             --timed <secs>  approve for a reusable window (once, if omitted)"
         );
         std::process::exit(2);
     };
     let mut state = State::load(&state_path);
     let result = match command.as_str() {
         "pair" => pair(&link, &mut state, &state_path),
-        "answer" => answer(&link, &mut state, &state_path, scan_back),
+        "answer" => answer(&link, &mut state, &state_path, scan_back, timed_secs),
         _ => unreachable!(),
     };
     if let Err(e) = result {
@@ -305,8 +322,16 @@ fn pair(link: &str, state: &mut State, state_path: &Path) -> Result<(), String> 
 /// Answer an approval request like the app does: open it, honor the
 /// recovery-sheet gate at EnrollKey, answer with the vault key's HMAC.
 /// A key created at EnrollKey is kept for the vault's later save/unlock
-/// requests.
-fn answer(link: &str, state: &mut State, state_path: &Path, scan_back: bool) -> Result<(), String> {
+/// requests. `timed_secs` is the approval screen's scope choice
+/// (passlane#94): `None` approves once; a window grants the CLI a
+/// reusable session for exactly that long.
+fn answer(
+    link: &str,
+    state: &mut State,
+    state_path: &Path,
+    scan_back: bool,
+    timed_secs: Option<u32>,
+) -> Result<(), String> {
     if state.enc_secret.is_empty() {
         return Err("not paired yet: run 'sim-app pair <link>' first".into());
     }
@@ -411,13 +436,17 @@ fn answer(link: &str, state: &mut State, state_path: &Path, scan_back: bool) -> 
     };
 
     let answer = hmac_sha1(&secret, &challenge);
+    let scope = match timed_secs {
+        None => Scope::Once,
+        Some(seconds) => Scope::Timed { seconds },
+    };
     let response = passlane_approval::envelope::seal_reply(
         &mut OsRng,
         &app,
         &cli_pin,
         Body::ApprovalResponse {
             decision: Decision::Allow,
-            scope: Scope::Once,
+            scope,
             response: Some(SecretHex::from_bytes(&answer)),
         },
         &request.header().rid,
@@ -426,9 +455,13 @@ fn answer(link: &str, state: &mut State, state_path: &Path, scan_back: bool) -> 
     )
     .map_err(|e| format!("could not seal the response: {e}"))?;
     println!(
-        "Answered ({} for vault '{}') — paste this back, or 'passlane approve --response':\n{}",
+        "Answered ({} for vault '{}', {}) — paste this back, or 'passlane approve --response':\n{}",
         describe(operation),
         vault_name,
+        match scope {
+            Scope::Once => "once".into(),
+            Scope::Timed { seconds } => format!("reusable for {seconds}s"),
+        },
         response.to_base64url()
     );
     if created_sheet {

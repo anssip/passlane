@@ -19,6 +19,7 @@ pub mod unlock;
 pub mod vault;
 
 use std::io::IsTerminal;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::keychain;
@@ -669,6 +670,84 @@ pub fn copy_to_clipboard(value: &str) {
     if let Err(e) = Clipboard::new().and_then(|mut ctx| ctx.set_text(value)) {
         eprintln!("Failed to copy to clipboard: {}", e);
     }
+}
+
+/// The process's clipboard handle, created once and kept alive for the
+/// process's life (passlane#93, review round 3): on X11, clipboard
+/// content lives only as long as an owning process serves it — dropping
+/// the handle right after a copy would make the success notice a lie on
+/// exactly the setups that have no clipboard manager to inherit the
+/// content. macOS, Windows and Wayland hold the content in the
+/// OS/compositor, so the lifetime matters only on X11, where the
+/// interactive ceremonies (pairing, enrollment, the approval prompt)
+/// outlive the paste by design. Short-lived commands (`approvals
+/// link`) still rely on the platform's persistence — a clipboard
+/// manager, or the OS-held clipboard everywhere else; passlane will
+/// not fork a daemon for that.
+static CLIPBOARD: Mutex<Option<Clipboard>> = Mutex::new(None);
+
+/// Run `f` with the process's clipboard handle, creating it once; the
+/// handle is kept in [`CLIPBOARD`] afterwards, so the copy outlives
+/// this call. Nothing happens when the platform has no clipboard.
+fn with_clipboard(f: impl FnOnce(&mut Clipboard)) {
+    let mut guard = CLIPBOARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        *guard = Clipboard::new().ok();
+    }
+    if let Some(ctx) = guard.as_mut() {
+        f(ctx);
+    }
+}
+
+/// Copy an approval link to the clipboard at the moment it is printed
+/// (passlane#93), with a one-line notice — request links and pairing
+/// links alike: the exact bytes the command just printed, so the desk
+/// ceremony needs no terminal selection (wrapped lines, adjacent QR
+/// rows and two-line selections were the whole recurring failure
+/// class). The printed link and QR stay the source of truth; the
+/// clipboard is the exact paste path.
+///
+/// - **Interactive terminals only**: a real TTY, exactly where the
+///   paste-prompt is. Headless and agent runs never touch the
+///   clipboard — their link is relayed from stdout, not pasted.
+/// - **No clearing timer**, unlike password copies: an approval link
+///   is HPKE ciphertext sealed to the paired phone, nonce-guarded by
+///   the replay store and expiring in minutes — not a secret worth
+///   scrubbing the clipboard for. A pairing link is the exception: its
+///   fragment carries the raw pairing secret, so the pairing ceremony
+///   clears the clipboard when it ends (if the link is still there).
+/// - **A platform without a working clipboard degrades silently**: the
+///   printed link is still there; a failure warning would only be
+///   noise next to it.
+pub(crate) fn copy_approval_link(link: &str) {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return;
+    }
+    let mut copied = false;
+    with_clipboard(|ctx| copied = ctx.set_text(link).is_ok());
+    if copied {
+        eprintln!("Approval link copied to the clipboard.");
+    }
+}
+
+/// Clear the clipboard, but only if it still holds exactly `expected`
+/// (passlane#93 review: a pairing link's fragment carries the raw
+/// pairing secret, so the copy that carried it must not outlive the
+/// ceremony — while anything the person copied since is theirs and
+/// stays). Silent on every failure: a clipboard that cannot be read or
+/// cleared is the platform's business, and the printed link is still
+/// the source of truth.
+pub(crate) fn clear_clipboard_if_it_holds(expected: &str) {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return;
+    }
+    with_clipboard(|ctx| {
+        if ctx.get_text().is_ok_and(|current| current == expected) {
+            let _ = ctx.clear();
+        }
+    });
 }
 
 /// Copies `value` to the clipboard, then waits `timeout_secs` seconds (or until

@@ -80,14 +80,19 @@ needs it:
   even on a rejection) versus which one the prompt waited for, with the
   re-run guidance. There is no re-prompt; the recovery for a dead blob
   is a fresh request, and that comes from re-running the command.
-  The exception that stays live: a paste that is the recovery sheet's
-  secret — 40 hex characters, bare or as the versioned
-  `passlane-vkey:v=1;k=…` payload a scan of the sheet's QR gives — is
-  not a dead blob but the wrong *kind* of string, so it is refused with
-  guidance (the secret belongs on the phone: the enrollment's
-  type-the-secret-back step, or a recovery re-import) and the prompt
-  keeps waiting for the response the phone app copies after approving
-  (#88).
+  The exceptions that stay live — pastes that are not dead blobs but
+  the wrong *kind* of string, refused with guidance while the prompt
+  keeps waiting for the response the phone app copies after approving:
+  - the recovery sheet's **secret** — 40 hex characters, bare or as the
+    versioned `passlane-vkey:v=1;k=…` payload a scan of the sheet's QR
+    gives — refused with guidance naming the phone as the secret's
+    destination: the enrollment's type-the-secret-back step, or a
+    recovery re-import (#88);
+  - a **request link** — this command's own link pasted back at the
+    prompt, in scheme form (`https://…/approve.html#…`) or the domain
+    form a stripped-scheme hand-off leaves — refused with guidance
+    naming the app as the link's destination and the bare base64url
+    blob this prompt wants instead (#92).
   Ceremonies announce their approval count up front (an enrollment is
   "one approval: create the key — answering it re-keys the vault"), and
   the approval page labels each response with the request it answers and
@@ -101,6 +106,79 @@ needs it:
   --session <secs>` holds one approval (with the master password) for
   repeated use until it expires. `passlane lock` drops it with
   everything else.
+
+The link the command prints goes to the **clipboard** at the same
+moment (#93) — request links and pairing links alike: one line says so,
+and the desk ceremony needs no terminal selection (wrapped lines,
+adjacent QR rows and two-line selections were the recurring failure
+class). Paste into the phone app, approve, paste the response back. The
+copy happens only where the paste-prompt does, at a real terminal; a
+headless run's link is stdout, for an agent to relay, and its clipboard
+is untouched. The clipboard handle lives as long as the command, so the
+copy outlives the paste on X11 (where clipboard content needs an owning
+process — the interactive ceremonies are exactly that). No clearing
+timer, unlike password copies: an approval link is HPKE ciphertext
+sealed to the paired phone, nonce-guarded and expiring in minutes —
+not a secret. A pairing link is the exception: its fragment carries
+the raw pairing secret, so the pairing ceremony clears the clipboard
+when it ends, if the link is still there.
+
+## The timed scope (one approval, one hour)
+
+Every *unlock* request offers the timed scope (#94): the approval
+screen shows the choice — approve once, or approve for the window —
+and an answer granted with it is held as a session by the session
+agent, in memory, for exactly what the approver granted. Until it
+expires (or a save rotates the seed), every command opens the vault
+without asking the phone again; a command that writes — `add`, `edit`,
+`passwd` — still asks for its save, because every save needs the new
+seed's own answer. That is the bridge over `add`'s double ask: with a
+session live, `add` is one approval, the save's.
+
+The window is the approval protocol's cap, **one hour** — the first
+15-minute tier was shorter than a desk sitting, and timed sessions are
+the normal mode for unattended work ([passlane-ios PLAN
+§3.2](https://github.com/anssip/passlane-ios/blob/main/PLAN.md)). The
+trade-off, recorded where the cap lives: for the window's duration, a
+held answer opens the vault without re-asking.
+
+The CLI teaches this where it hurts, and only there (#94):
+
+- when an approval completes and **no session is held**, one line
+  suggests the bridge — once per run, never while a session covers
+  what comes next (a timed window was granted, a hold landed, or
+  `unlock --session` is on its way). The wording follows the
+  approver's screen: the app's users are told to use its once/timed
+  choice; the Phase 0 approval page, which answers once only, is told
+  about `unlock --session` instead — never an option their screen
+  does not offer.
+- when a run's **second approval arrives** — the save after the unlock
+  — a note says what would have bridged the unlock, and how far the
+  bridge reaches: until it expires or a save rotates the vault's seed.
+
+The approver's chosen window is the bound on every hold of their
+answer, measured as the verifier's own deadline: a hold landing later
+keeps only what remains of the window (the work between the paste and
+the deposit cannot stretch it), a grant whose window has passed is not
+held at all, and an answer a live session already holds is not
+re-deposited. `passlane unlock --session` reports the phone answer's
+own expiry when it is shorter than the password session's.
+
+The deposit-offer (see [session-agent.md](session-agent.md)) remains
+the once-scoped approval's way in: the CLI's own question, asked after
+a verified paste. Saves and enrollments never offer the timed scope —
+their answers belong to the writes that asked for them.
+
+**One approval per `add` is out of scope, deliberately** (passlane#94,
+so the idea is not re-chased): `add` asks twice — the unlock, then the
+save — because every save rotates the KDF seed and the write always
+needs its own fresh answer; #89's mint-inside-the-write escape applies
+only to enrollment, where no prior unlock exists to piggyback on.
+Making `add` one approval would need the CLI to choose the next seed
+before the write — keepass-ng generates the KDF seed inside the save
+with no public API that accepts a caller-chosen one (the #89 finding),
+so it is an upstream keepass-ng change, not a passlane one. The timed
+session is the bridge.
 
 Without a session agent there is nowhere to keep an answer: the
 approval is refused *before* anything is recorded, so the same response
@@ -303,14 +381,19 @@ this vault.
 
 ## Limits, honestly
 
-- Every open needs a human approval. That is the point; use
-  `unlock --session` when a task needs many commands.
+- Every open needs a human approval. That is the point; approve with
+  the timed scope (or `unlock --session`) when a task needs many
+  commands.
 - Saving — or enrolling a phone-held key — without a terminal blocks
   waiting for the approval (the seed each needs only exists during its
   write) — with the session agent it completes as soon as the owner
   approves; without it, the command refuses up front with guidance.
   An enrollment, unlike an open, cannot exit and be re-run to consume
   an approval: its request is minted inside the write (passlane#89).
+- A command that writes always pays two approvals (the unlock, then the
+  save): the save's seed is fresh, and only the timed session bridges
+  the unlock half — one approval per write is out of scope (see the
+  timed-scope section above for the recorded reason).
 - Enrollment while a hardware key is enrolled (or the reverse) is
   refused: one challenge-response factor per vault, like the kdbx
   format.

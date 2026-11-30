@@ -35,16 +35,16 @@ use passlane_core::vault::entities::Error;
 use zeroize::Zeroizing;
 
 /// How long an "Approve for this session" choice in the ask flow is
-/// held. Mirrors the approval protocol's default session cap; a unit
-/// test pins the two together.
-pub const REVEAL_SESSION_SECS: u32 = 900;
+/// held. Mirrors the approval protocol's default session cap (the
+/// one-hour tier, passlane#94); a unit test pins the two together.
+pub const REVEAL_SESSION_SECS: u32 = 3600;
 
 /// How long the deposit-offer (passlane#77) holds a phone-held key's
 /// pasted answer in the agent. The approval protocol's default session
 /// cap — the same duration an "Approve for this session" reveal gets —
 /// so every kind of held approval ages out together; a unit test pins
 /// the two together.
-pub(crate) const DEPOSIT_SESSION_SECS: u32 = 900;
+pub(crate) const DEPOSIT_SESSION_SECS: u32 = 3600;
 
 /// Set to `0` (or `false`/`no`/`off`) to stop the CLI from auto-starting
 /// the session agent (passlane#77) — for setups where launchd/systemd
@@ -304,7 +304,7 @@ fn autostart_opted_out() -> bool {
 
 /// The cap a spawned agent is started with: enough for the request that
 /// triggered it, never below the default cap (a lower one would refuse
-/// ordinary 900s sessions), never above the hard cap (nothing may be
+/// ordinary 3600s sessions), never above the hard cap (nothing may be
 /// held that long, so an over-cap request still fails honestly).
 #[cfg(unix)]
 fn autostart_cap(needed_session_secs: u64) -> u64 {
@@ -618,11 +618,13 @@ pub fn agent_running() -> bool {
 /// challenge; an agent that is configured but cannot be used is an error,
 /// like any other unusable source in the chain. The key serves only that
 /// one challenge: the fresh seed a save issues goes back to the link
-/// transport, so saving still asks the holder.
+/// transport, so saving still asks the holder. The session's expiry (a
+/// timed one) travels with the answer: it is already held until then,
+/// and nothing may extend past it (passlane#94).
 pub fn held_phone_answer(
     config: &crate::vault_registry::VaultConfig,
 ) -> Result<Option<passlane_core::challenge::ChallengeFactor>, AgentError> {
-    let Some(answer) = try_challenge_response_current(config)? else {
+    let Some((answer, held_until)) = try_challenge_response_current(config)? else {
         return Ok(None);
     };
     let seed = crate::phone_key::kdf_seed::read_kdf_seed(&config.path)
@@ -631,15 +633,18 @@ pub fn held_phone_answer(
     // seed a save issues back to the link transport (resolved only then)
     // — a save always asks the holder again.
     Ok(Some(crate::phone_key::held_answer_key(
-        config, seed, answer,
+        config, seed, answer, held_until,
     )))
 }
 
 /// [`held_phone_answer`]'s agent lookup, separated so the transport's
-/// warn-and-skip rule is not forced on the chain's error rule.
+/// warn-and-skip rule is not forced on the chain's error rule. Returns
+/// the answer with the holding session's expiry (`None` when it was a
+/// single-use one this fetch consumed).
+#[allow(clippy::type_complexity)]
 fn try_challenge_response_current(
     config: &crate::vault_registry::VaultConfig,
-) -> Result<Option<Zeroizing<Vec<u8>>>, AgentError> {
+) -> Result<Option<(Zeroizing<Vec<u8>>, Option<u64>)>, AgentError> {
     let seed = crate::phone_key::kdf_seed::read_kdf_seed(&config.path)
         .map_err(|e| AgentError::Protocol(e.message))?;
     let challenge_hex = passlane_approval::encoding::hex_encode(&seed);
@@ -662,7 +667,7 @@ fn try_challenge_response_current(
                     bytes.len()
                 )));
             }
-            Ok(Some(Zeroizing::new(bytes)))
+            Ok(Some((Zeroizing::new(bytes), expiry)))
         }
         Err(AgentError::Server {
             code: ErrorCode::NotFound,
@@ -699,10 +704,15 @@ fn note_phone_answer_backing() {
 
 /// The answer a live session holds for a phone-held key (passlane#53):
 /// exactly this vault and challenge (lower-case hex), consumed when the
-/// session is single-use. `None` when the agent is absent or holds
-/// nothing for that challenge — a vault that was saved since has a new
-/// seed, and answers for the old one are not answers for it.
-pub fn try_challenge_response(vault: &str, challenge_hex: &str) -> Option<Zeroizing<Vec<u8>>> {
+/// session is single-use — with the session's expiry when it is a timed
+/// one that keeps holding the answer after the fetch. `None` when the
+/// agent is absent or holds nothing for that challenge — a vault that
+/// was saved since has a new seed, and answers for the old one are not
+/// answers for it.
+pub fn try_challenge_response(
+    vault: &str,
+    challenge_hex: &str,
+) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
     let mut client = try_connect()?;
     match client.get_challenge_response(vault, challenge_hex) {
         Ok((response, expiry)) => {
@@ -727,7 +737,7 @@ pub fn try_challenge_response(vault: &str, challenge_hex: &str) -> Option<Zeroiz
                 );
                 return None;
             }
-            Some(Zeroizing::new(bytes))
+            Some((Zeroizing::new(bytes), expiry))
         }
         Err(AgentError::Server {
             code: ErrorCode::NotFound,
@@ -741,6 +751,39 @@ pub fn try_challenge_response(vault: &str, challenge_hex: &str) -> Option<Zeroiz
             None
         }
     }
+}
+
+/// Marks that this process is `unlock --session`: the action holds the
+/// phone answer itself, with the requested duration and whatever the
+/// approver granted both applied (passlane#94). The transport's own
+/// session suggestions — the deposit-offer, a timed grant's automatic
+/// deposit, the tip — stand down while the marker lives, so the flow
+/// creates one session instead of an automatic one plus an explicit
+/// one, and never suggests what the running command is already doing.
+/// Drop the guard and the marker clears.
+pub(crate) struct ExplicitHold;
+
+static EXPLICIT_HOLD_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+impl ExplicitHold {
+    /// Mark this process as holding the phone answer explicitly.
+    pub(crate) fn mark() -> Self {
+        EXPLICIT_HOLD_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ExplicitHold {
+    fn drop(&mut self) {
+        EXPLICIT_HOLD_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether `unlock --session` (or anything else that holds the phone
+/// answer explicitly) is running right now.
+pub fn explicit_hold_pending() -> bool {
+    EXPLICIT_HOLD_PENDING.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Hold a phone-held key's answer in the agent (memory only) for one
@@ -772,38 +815,35 @@ pub fn create_challenge_response_session(
 }
 
 /// Hold a phone-held key's freshly pasted answer in the agent so it
-/// outlives the command that asked for it (the deposit-offer,
-/// passlane#77). Starts an agent when none is running and auto-start is
-/// allowed — the offer is only made when that could succeed — and holds
-/// the answer for [`DEPOSIT_SESSION_SECS`]. An agent whose cap is below
-/// that refuses the session (the agent's cap rules are obeyed, never
-/// bent) and the caller reports it as a warning: the vault is already
-/// open, the deposit was an offer, not a requirement. Returns the
-/// session's expiry (unix seconds).
+/// outlives the command that asked for it — the deposit-offer
+/// (passlane#77) for `DEPOSIT_SESSION_SECS`, or a timed-scoped approval
+/// for the window the approver granted (passlane#94). Starts an agent
+/// when none is running and auto-start is allowed — the offer is only
+/// made when that could succeed, and an approver granting a timed scope
+/// chose the hold — and holds the answer for `secs`. An agent whose cap
+/// is below that refuses the session (the agent's cap rules are obeyed,
+/// never bent) and the caller reports it as a warning: the vault is
+/// already open, the deposit was an offer, not a requirement. Returns
+/// the session's expiry (unix seconds).
 pub(crate) fn deposit_answer_session(
     vault: &str,
     challenge_hex: &str,
     response_hex: &str,
+    secs: u32,
 ) -> Result<u64, Error> {
-    let mut client = connect_or_start(DEPOSIT_SESSION_SECS as u64)?;
+    let mut client = connect_or_start(secs as u64)?;
     let grant = GrantSpec::ChallengeResponse {
         challenge: SecretString::new(challenge_hex),
         response: SecretString::new(response_hex),
     };
-    match client.create_session(
-        vault,
-        grant,
-        Scope::Timed {
-            seconds: DEPOSIT_SESSION_SECS,
-        },
-    ) {
+    match client.create_session(vault, grant, Scope::Timed { seconds: secs }) {
         Ok(created) => Ok(created.expires_at.unwrap_or(0)),
         Err(AgentError::Server {
             code: ErrorCode::TooLong,
             message,
         }) => Err(Error::new(&format!(
-            "{message}. The offer holds {DEPOSIT_SESSION_SECS}s approvals; restart \
-             passlane-agent with --max-session-secs 900 or higher to accept them."
+            "{message}. The hold is for {secs}s approvals; restart passlane-agent with \
+             --max-session-secs {secs} or higher to accept them."
         ))),
         Err(e) => Err(to_error(e)),
     }
@@ -814,7 +854,11 @@ pub(crate) fn deposit_answer_session(
 pub(crate) struct AgentAnswerStore;
 
 impl crate::phone_key::transport::AnswerStore for AgentAnswerStore {
-    fn take(&self, vault: &str, challenge_hex: &str) -> Option<Zeroizing<Vec<u8>>> {
+    fn take(
+        &self,
+        vault: &str,
+        challenge_hex: &str,
+    ) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
         try_challenge_response(vault, challenge_hex)
     }
 
@@ -822,8 +866,14 @@ impl crate::phone_key::transport::AnswerStore for AgentAnswerStore {
         agent_running()
     }
 
-    fn deposit(&self, vault: &str, challenge_hex: &str, answer_hex: &str) -> Result<u64, String> {
-        deposit_answer_session(vault, challenge_hex, answer_hex).map_err(|e| e.message)
+    fn deposit(
+        &self,
+        vault: &str,
+        challenge_hex: &str,
+        answer_hex: &str,
+        secs: u32,
+    ) -> Result<u64, String> {
+        deposit_answer_session(vault, challenge_hex, answer_hex, secs).map_err(|e| e.message)
     }
 }
 
@@ -940,7 +990,7 @@ pub fn open_reveal_session(
             message,
         }) => Err(Error::new(&format!(
             "{message}. The ask flow holds {REVEAL_SESSION_SECS}s approvals; restart \
-             passlane-agent with --max-session-secs 900 or higher."
+             passlane-agent with --max-session-secs {REVEAL_SESSION_SECS} or higher."
         ))),
         Err(e) => Err(to_error(e)),
     }
@@ -1743,8 +1793,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_spawned_cap_accommodates_the_request_within_the_hard_cap() {
-        assert_eq!(autostart_cap(60), 900, "never below the default cap");
-        assert_eq!(autostart_cap(900), 900);
+        assert_eq!(autostart_cap(60), 3600, "never below the default cap");
+        assert_eq!(autostart_cap(900), 3600);
         assert_eq!(
             autostart_cap(3600),
             3600,
