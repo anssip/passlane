@@ -128,8 +128,11 @@ pub(crate) fn not_running_error() -> Error {
 /// Connect to the agent, starting one when none is running and that is
 /// allowed (passlane#77). Used wherever the CLI is otherwise about to
 /// fail with "the session agent is not running": `unlock --session`, the
-/// no-terminal deposit flow of `approve --response`, and an accepted
-/// deposit-offer.
+/// no-terminal deposit flow of `approve --response`, an accepted
+/// deposit-offer, and the interactive hold of a timed-scoped approval
+/// (passlane#96) — there the command itself does not fail, but the hold
+/// would be dropped with a warning whose "then try again" races the
+/// answer's reuse window, so an agent is started instead.
 ///
 /// The boundaries that make auto-start safe:
 ///
@@ -817,21 +820,38 @@ pub fn create_challenge_response_session(
 /// Hold a phone-held key's freshly pasted answer in the agent so it
 /// outlives the command that asked for it — the deposit-offer
 /// (passlane#77) for `DEPOSIT_SESSION_SECS`, or a timed-scoped approval
-/// for the window the approver granted (passlane#94). Starts an agent
-/// when none is running and auto-start is allowed — the offer is only
-/// made when that could succeed, and an approver granting a timed scope
-/// chose the hold — and holds the answer for `secs`. An agent whose cap
-/// is below that refuses the session (the agent's cap rules are obeyed,
-/// never bent) and the caller reports it as a warning: the vault is
-/// already open, the deposit was an offer, not a requirement. Returns
-/// the session's expiry (unix seconds).
+/// for the window the approver granted (passlane#94, held on the
+/// interactive path since passlane#96). Starts an agent when none is
+/// running and auto-start is allowed — the offer is only made when that
+/// could succeed, and an approver granting a timed scope chose the hold
+/// — and holds the answer for `secs`. An agent whose cap is below that
+/// refuses the session (the agent's cap rules are obeyed, never bent)
+/// and the caller reports it as a warning: the vault is already open,
+/// the deposit was an offer, not a requirement. Returns the session's
+/// expiry (unix seconds).
 pub(crate) fn deposit_answer_session(
     vault: &str,
     challenge_hex: &str,
     response_hex: &str,
     secs: u32,
 ) -> Result<u64, Error> {
-    let mut client = connect_or_start(secs as u64)?;
+    deposit_answer_session_with(vault, challenge_hex, response_hex, secs, &connect_or_start)
+}
+
+/// [`deposit_answer_session`] with the connect step injected, so the
+/// interactive hold's auto-start is testable against an in-process
+/// server with a spawn double (passlane#96), exactly as #77's tests
+/// double [`connect_or_start`]: the deposit body — the session, its
+/// scope, the cap-refusal mapping — is the production one; only how the
+/// agent is reached (or refused) is injected.
+pub(crate) fn deposit_answer_session_with(
+    vault: &str,
+    challenge_hex: &str,
+    response_hex: &str,
+    secs: u32,
+    connect: &dyn Fn(u64) -> Result<AgentClient, Error>,
+) -> Result<u64, Error> {
+    let mut client = connect(secs as u64)?;
     let grant = GrantSpec::ChallengeResponse {
         challenge: SecretString::new(challenge_hex),
         response: SecretString::new(response_hex),
@@ -1874,6 +1894,129 @@ mod tests {
                 Scope::Timed { seconds: 300 },
             )
             .unwrap();
+    }
+
+    /// The interactive hold's deposit (passlane#96): no agent running,
+    /// one allowed to start — the deposit starts it (the spawn doubled
+    /// by an in-process server, as the auto-start tests double it), the
+    /// session lands in the agent that was started for the granted
+    /// window, and the spawned agent's cap accommodates it, floored at
+    /// the default cap like every auto-start.
+    #[cfg(unix)]
+    #[test]
+    fn the_timed_holds_deposit_with_no_agent_starts_one_and_lands() {
+        let _guard = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let defaults = DefaultSocketDir::new();
+        let plans = Mutex::new(Vec::new());
+        let challenge = "ab".repeat(32);
+        let answer = "07".repeat(20);
+        let until = deposit_answer_session_with(
+            "work",
+            &challenge,
+            &answer,
+            900,
+            &|needed| {
+                connect_or_start_with(needed, &|plan| {
+                    plans.lock().unwrap().push(plan.clone());
+                    serve_like_the_daemon(plan).map(|_| ())
+                })
+            },
+        )
+        .unwrap();
+        // The session really landed in the agent the double started,
+        // with the expiry the deposit reported.
+        let mut client = AgentClient::connect(&defaults.socket()).unwrap();
+        let (held, expiry) = client.get_challenge_response("work", &challenge).unwrap();
+        assert_eq!(held.as_str(), answer);
+        assert_eq!(expiry, Some(until));
+        assert!(
+            until > now_secs() && until <= now_secs() + 900,
+            "held for the granted window: {until}"
+        );
+        let plans = plans.into_inner().unwrap();
+        assert_eq!(plans.len(), 1, "exactly one spawn");
+        assert_eq!(plans[0].socket, defaults.socket());
+        assert_eq!(
+            plans[0].max_session_secs, 3600,
+            "the requested window shaped the spawned agent's cap"
+        );
+    }
+
+    /// The refusals the interactive hold's deposit meets (passlane#96):
+    /// a socket named by `PASSLANE_AGENT_SOCK` that nothing serves, a
+    /// missing binary, an opted-out environment. Nothing is spawned, and
+    /// each refusal is exactly today's error — the warning the CLI shows
+    /// under "the approval was not held" stays as it was.
+    #[cfg(unix)]
+    #[test]
+    fn the_timed_holds_deposit_refusals_keep_todays_errors() {
+        let _guard = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let challenge = "ab".repeat(32);
+        let answer = "07".repeat(20);
+        let never_spawn = &|plan: &AutostartPlan| -> Result<(), String> {
+            panic!("a refusal must spawn nothing: {plan}")
+        };
+        // A dead socket named by PASSLANE_AGENT_SOCK: the
+        // configured-socket error, never a silent fallback (passlane#65).
+        let dir = tempfile::tempdir().unwrap();
+        let named = EnvVar::set(SOCKET_ENV, dir.path().join("named.sock"));
+        let err = deposit_answer_session_with(
+            "work",
+            &challenge,
+            &answer,
+            900,
+            &|needed| connect_or_start_with(needed, never_spawn),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("unset PASSLANE_AGENT_SOCK"),
+            "the configured-socket error: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("named.sock"),
+            "it names the dead socket: {}",
+            err.message
+        );
+        drop(named);
+
+        // The opt-out and the missing binary: today's not-running
+        // message, verbatim.
+        let _defaults = DefaultSocketDir::new();
+        let opt_out = EnvVar::set(AUTOSTART_ENV, "0");
+        let err = deposit_answer_session_with(
+            "work",
+            &challenge,
+            &answer,
+            900,
+            &|needed| connect_or_start_with(needed, never_spawn),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            not_running_error().message,
+            "PASSLANE_AGENT_AUTOSTART=0 keeps today's message"
+        );
+        drop(opt_out);
+
+        let _bin = EnvVar::set(AGENT_BIN_ENV, "/nonexistent/passlane-agent-stub");
+        let err = deposit_answer_session_with(
+            "work",
+            &challenge,
+            &answer,
+            900,
+            &|needed| connect_or_start_with(needed, never_spawn),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            not_running_error().message,
+            "a missing binary keeps today's message"
+        );
     }
 
     #[cfg(unix)]

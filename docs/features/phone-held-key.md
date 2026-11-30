@@ -164,6 +164,14 @@ held at all, and an answer a live session already holds is not
 re-deposited. `passlane unlock --session` reports the phone answer's
 own expiry when it is shorter than the password session's.
 
+With no agent running, the hold starts one — the approver chose the
+window, which is exactly what an empty, memory-only daemon is for
+([session-agent.md](session-agent.md): the fourth auto-start path,
+passlane#96). A socket named by `PASSLANE_AGENT_SOCK` that nothing
+serves, a missing `passlane-agent` binary, or an opted-out environment
+keeps the hold's warning instead: the vault is already open, but the
+answer dies with this command.
+
 The deposit-offer (see [session-agent.md](session-agent.md)) remains
 the once-scoped approval's way in: the CLI's own question, asked after
 a verified paste. Saves and enrollments never offer the timed scope —

@@ -2023,6 +2023,305 @@ pub(crate) mod tests {
         );
     }
 
+    // -- passlane#96: the interactive hold auto-starts the agent --
+
+    /// The production store's deposit path with the connect step
+    /// injected (passlane#96): `deposit` runs the real deposit body
+    /// (`session_agent::deposit_answer_session`), and the injected
+    /// connect starts an in-process agent on a scratch socket — the
+    /// spawn double, as #77's auto-start tests use one. `take` then
+    /// reads that agent, so a landed hold really serves the next
+    /// command.
+    #[cfg(unix)]
+    struct SpawningStore {
+        /// The socket the doubled agent serves.
+        socket: PathBuf,
+        /// The `needed_session_secs` every deposit asked the connect for.
+        asked_secs: Mutex<Vec<u64>>,
+    }
+
+    #[cfg(unix)]
+    impl SpawningStore {
+        fn new(root: &Path) -> Self {
+            Self {
+                socket: root.join("agent.sock"),
+                asked_secs: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn client(&self) -> Option<passlane_agent::client::AgentClient> {
+            passlane_agent::client::AgentClient::connect(&self.socket).ok()
+        }
+
+        /// The windows the deposits asked the connect for.
+        fn asked_secs(&self) -> Vec<u64> {
+            self.asked_secs.lock().unwrap().clone()
+        }
+    }
+
+    #[cfg(unix)]
+    impl AnswerStore for SpawningStore {
+        fn take(
+            &self,
+            vault: &str,
+            challenge_hex: &str,
+        ) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
+            let mut client = self.client()?;
+            match client.get_challenge_response(vault, challenge_hex) {
+                Ok((response, expiry)) => {
+                    let bytes = passlane_approval::encoding::hex_decode(&response).ok()?;
+                    (bytes.len() == passlane_approval::message::CHALLENGE_RESPONSE_LEN)
+                        .then_some((Zeroizing::new(bytes), expiry))
+                }
+                Err(_) => None,
+            }
+        }
+
+        fn is_running(&self) -> bool {
+            self.client().is_some()
+        }
+
+        fn deposit(
+            &self,
+            vault: &str,
+            challenge_hex: &str,
+            answer_hex: &str,
+            secs: u32,
+        ) -> Result<u64, String> {
+            let socket = self.socket.clone();
+            crate::session_agent::deposit_answer_session_with(
+                vault,
+                challenge_hex,
+                answer_hex,
+                secs,
+                &|needed| {
+                    self.asked_secs.lock().unwrap().push(needed);
+                    serve_on(&socket)
+                },
+            )
+            .map_err(|e| e.message)
+        }
+    }
+
+    /// Bind an in-process agent on `socket` and return a client to it —
+    /// the spawn double for a deposit's connect (passlane#96), like
+    /// `serve_like_the_daemon` in the session-agent tests: a socket
+    /// already being served is connected to, never re-bound.
+    #[cfg(unix)]
+    fn serve_on(socket: &Path) -> Result<passlane_agent::client::AgentClient, Error> {
+        use passlane_agent::server::{AgentConfig, AgentServer};
+        let config = AgentConfig::new(socket).with_sweep_interval(Duration::from_millis(20));
+        match AgentServer::bind(config) {
+            Ok(server) => {
+                std::thread::spawn(move || server.serve().unwrap());
+            }
+            // A double that is already serving: connect to it, exactly
+            // as a spawned daemon yields to one that won the bind.
+            Err(passlane_agent::error::AgentError::AlreadyRunning(_)) => {}
+            Err(e) => return Err(Error::new(&e.to_string())),
+        }
+        passlane_agent::client::AgentClient::connect(socket)
+            .map_err(|e| Error::new(&e.to_string()))
+    }
+
+    /// The acceptance case (passlane#96): an interactive approval granted
+    /// with the timed scope, no agent running, one allowed to start —
+    /// the hold lands, not the warning. The deposit runs the production
+    /// body with the connect doubled, the spawned agent keeps the answer
+    /// for the window the approver granted, and the next command rides
+    /// it without asking the phone again.
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_approval_with_no_agent_starts_one_and_lands_the_hold() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("approvals");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pin, page, passkey) = mock_page();
+        pin_approver(&dir, pin.clone(), None).unwrap();
+        let keys = Arc::new(Mutex::new((load_identity(&dir).unwrap(), page, passkey)));
+        let keys_for_paste = keys.clone();
+        let terminal = Arc::new(ScriptedTerminal::new(
+            None,
+            Box::new(move |shown| {
+                Some(page_answer_scoped(
+                    &keys_for_paste.lock().unwrap(),
+                    shown,
+                    Some(ANSWER),
+                    passlane_approval::message::Scope::Timed { seconds: 900 },
+                ))
+            }),
+        ));
+        let shown_notes = terminal.clone();
+        let store = Arc::new(SpawningStore::new(state.path()));
+        let transport = LinkTransport {
+            dir: dir.clone(),
+            holder: pin,
+            requester: "tester".into(),
+            interactive: true,
+            store: store.clone(),
+            terminal,
+            // The hold asks nothing of this gate: the approver already
+            // chose, so it deposits regardless — as in production, where
+            // `autostart_ready` only shapes the once-scoped offer.
+            could_autostart: false,
+            max_wait: Some(Duration::from_secs(30)),
+            poll_interval: Duration::from_millis(5),
+            log: crate::agent::ApprovalLog::at(state.path().join("approvals.log")),
+            approvals_asked: AtomicUsize::new(0),
+            session_held: std::sync::atomic::AtomicBool::new(false),
+            timed_seen: std::sync::atomic::AtomicBool::new(false),
+            tip_shown: std::sync::atomic::AtomicBool::new(false),
+        };
+        let request = PhoneRequest {
+            vault_id: "work".into(),
+            vault_name: "work".into(),
+            operation: Operation::Unlock,
+            challenge: [0x5a; 32],
+        };
+        let answer = transport.respond(&request).unwrap();
+        assert_eq!(answer.response.as_slice(), ANSWER);
+        assert_eq!(answer.origin, AnswerOrigin::LinkTransport);
+
+        // The hold landed: its note, and no warning.
+        let notes = shown_notes.notes();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("Held until") && n.contains("(memory only)")),
+            "the hold's note: {notes:?}"
+        );
+        assert!(
+            !notes.iter().any(|n| n.contains("Warning: the approval was not held")),
+            "the approver's window is not dropped: {notes:?}"
+        );
+        // The granted window shaped the deposit: 900 s granted, the hold
+        // asked for what remained of it.
+        let asked = store.asked_secs();
+        assert_eq!(asked.len(), 1, "one deposit: {asked:?}");
+        assert!(
+            asked[0] > 0 && asked[0] <= 900,
+            "the remaining window, not a fresh one: {asked:?}"
+        );
+        // The next command rides the session the deposit landed: no new
+        // request, no new prompt, the answer served by the agent.
+        let second = transport.respond(&request).unwrap();
+        assert_eq!(second.response.as_slice(), ANSWER);
+        assert_eq!(second.origin, AnswerOrigin::SessionAgent);
+        assert_eq!(shown_notes.shown().len(), 1, "no second request");
+        assert_eq!(shown_notes.prompts(), 1, "no second paste prompt");
+    }
+
+    /// A deposit through the real body whose connect refuses exactly as
+    /// the refusal cases do (passlane#96): the command still has its
+    /// answer, and the hold is dropped with today's warning, unchanged.
+    #[cfg(unix)]
+    struct RefusedConnect(String);
+
+    #[cfg(unix)]
+    impl AnswerStore for RefusedConnect {
+        fn take(
+            &self,
+            _vault: &str,
+            _challenge_hex: &str,
+        ) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
+            None
+        }
+
+        fn is_running(&self) -> bool {
+            false
+        }
+
+        fn deposit(
+            &self,
+            vault: &str,
+            challenge_hex: &str,
+            answer_hex: &str,
+            secs: u32,
+        ) -> Result<u64, String> {
+            let why = self.0.clone();
+            crate::session_agent::deposit_answer_session_with(
+                vault,
+                challenge_hex,
+                answer_hex,
+                secs,
+                &move |_| Err(Error::new(&why)),
+            )
+            .map_err(|e| e.message)
+        }
+    }
+
+    /// The refusals keep today's warning (passlane#96): a dead socket
+    /// named by `PASSLANE_AGENT_SOCK` (never a silent fallback,
+    /// passlane#65), and the not-running message a missing binary or an
+    /// opted-out environment produces. Each is the message the real
+    /// `connect_or_start` returns for its case, so the warning shown is
+    /// byte-for-byte today's.
+    #[cfg(unix)]
+    #[test]
+    fn hold_refusals_keep_todays_warning_through_the_deposit() {
+        let dead_socket = crate::session_agent::to_error(
+            passlane_agent::error::AgentError::NotListening(PathBuf::from("/tmp/dead-named.sock")),
+        )
+        .message;
+        for refusal in [
+            crate::session_agent::not_running_error().message,
+            dead_socket,
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            let dir = state.path().join("approvals");
+            std::fs::create_dir_all(&dir).unwrap();
+            let (pin, page, passkey) = mock_page();
+            pin_approver(&dir, pin.clone(), None).unwrap();
+            let keys = Arc::new(Mutex::new((load_identity(&dir).unwrap(), page, passkey)));
+            let keys_for_paste = keys.clone();
+            let terminal = Arc::new(ScriptedTerminal::new(
+                None,
+                Box::new(move |shown| {
+                    Some(page_answer_scoped(
+                        &keys_for_paste.lock().unwrap(),
+                        shown,
+                        Some(ANSWER),
+                        passlane_approval::message::Scope::Timed { seconds: 900 },
+                    ))
+                }),
+            ));
+            let shown_notes = terminal.clone();
+            let transport = LinkTransport {
+                dir: dir.clone(),
+                holder: pin,
+                requester: "tester".into(),
+                interactive: true,
+                store: Arc::new(RefusedConnect(refusal.clone())),
+                terminal,
+                could_autostart: false,
+                max_wait: Some(Duration::from_secs(30)),
+                poll_interval: Duration::from_millis(5),
+                log: crate::agent::ApprovalLog::at(state.path().join("approvals.log")),
+                approvals_asked: AtomicUsize::new(0),
+                session_held: std::sync::atomic::AtomicBool::new(false),
+                timed_seen: std::sync::atomic::AtomicBool::new(false),
+                tip_shown: std::sync::atomic::AtomicBool::new(false),
+            };
+            let answer = transport
+                .respond(&PhoneRequest {
+                    vault_id: "work".into(),
+                    vault_name: "work".into(),
+                    operation: Operation::Unlock,
+                    challenge: [0x5a; 32],
+                })
+                .unwrap();
+            assert_eq!(answer.response.as_slice(), ANSWER);
+            assert_eq!(answer.origin, AnswerOrigin::LinkTransport);
+            let notes = shown_notes.notes();
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n == &format!("Warning: the approval was not held: {refusal}")),
+                "today's warning, unchanged: {notes:?}"
+            );
+        }
+    }
+
     /// The tip: an approval completes, nothing is held, the next
     /// command will re-ask — the once-tapper is told the timed scope
     /// exists, once per run.
