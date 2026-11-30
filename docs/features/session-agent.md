@@ -299,14 +299,14 @@ or, on one path, about to drop an approval the approver asked to hold:
   approval screen, so the pasted answer is held for what remains of it,
   no question asked. What remains is measured when the deposit starts;
   the session's own clock begins when the agent accepts it, so the end
-  can sit past the deadline by however long the deposit's connect took
-  — milliseconds from an agent that is already running, up to the
-  accept wait plus the session request's timeout when one had to be
-  started — and the "Held until" the run prints is the agent's own
-  expiry, never a guess. Nothing fails without an agent — the vault is
-  already open — but the hold would be dropped with a warning whose
-  "then try again" races the answer's reuse window; the started agent
-  is what keeps it instead.
+  can sit past the deadline by however long the deposit took —
+  milliseconds from an agent that is already running, and more when
+  one has to be started: the spawn, its accept wait, and the session
+  request each add theirs — and the "Held until" the run prints is the
+  agent's own expiry, never a guess. Nothing fails without an agent —
+  the vault is already open — but the hold would be dropped with a
+  warning whose "then try again" races the answer's reuse window; the
+  started agent is what keeps it instead.
 
 How it starts the daemon:
 

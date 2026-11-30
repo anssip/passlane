@@ -166,11 +166,11 @@ own expiry when it is shorter than the password session's. One edge
 remains by design: the remaining window is measured when the deposit
 starts, and the agent's session clock begins when the agent accepts
 the session — so the end can sit past the deadline by the deposit's
-connect time: milliseconds from an agent that is already running, up
-to the accept wait plus the session request's timeout when the hold
-had to start one (passlane#96). The "Held until" the run prints is
-the agent's own expiry, which is the truth of when the answer stops
-being served.
+own duration: milliseconds from an agent that is already running, and
+more when the hold has to start one — the spawn, its accept wait, and
+the session request each add theirs (passlane#96). The "Held until"
+the run prints is the agent's own expiry, which is the truth of when
+the answer stops being served.
 
 With no agent running, the hold starts one — the approver chose the
 window, which is exactly what an empty, memory-only daemon is for

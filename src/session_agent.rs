@@ -2110,6 +2110,7 @@ mod tests {
         let start = now_secs();
         let until = AnswerStore::deposit(&AgentAnswerStore, "work", &challenge, &answer, 900)
             .expect("the production store's deposit starts an agent");
+        let finished = now_secs();
         // The deposit's session really landed — read back through the
         // production store, which finds the agent the double started.
         let (held, expiry) = AnswerStore::take(&AgentAnswerStore, "work", &challenge)
@@ -2121,23 +2122,21 @@ mod tests {
             "the store sees the agent the deposit started"
         );
         reset_phone_answer_backing();
-        // The expiry contract: the full window, measured from the agent's
-        // accept, and no more than the deposit's waits past it — the
-        // accept wait bounds the poll for a spawned agent's socket, the
-        // request timeout bounds the session request itself; together
-        // they bound how far past the window the end can sit (the docs'
-        // "the deposit's connect time", not a startup-only bound).
+        // The expiry contract, two-sided: the session's clock starts at
+        // the agent's accept — the delayed double shows that, a second
+        // after the deposit began — and the agent grants exactly the
+        // window it was asked for from that clock, so the end never
+        // runs past the deposit's finish by more than the window. The
+        // deposit's own duration (spawn, accept, request) shifts where
+        // the window starts, never how long it lasts.
         assert!(
             until >= start + 900 + 1,
             "the session's clock starts at the agent's accept, a second after the deposit \
              began: {until}"
         );
         assert!(
-            until <= start
-                + 900
-                + AUTOSTART_ACCEPT_BUDGET.as_secs()
-                + passlane_agent::client::REQUEST_TIMEOUT.as_secs(),
-            "the window plus the deposit's waits bounds the end: {until}"
+            until <= finished + 900,
+            "the agent grants the window it was asked for, from its own clock: {until}"
         );
     }
 
