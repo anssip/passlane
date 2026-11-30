@@ -2025,13 +2025,15 @@ pub(crate) mod tests {
 
     // -- passlane#96: the interactive hold auto-starts the agent --
 
-    /// The production store's deposit path with the connect step
-    /// injected (passlane#96): `deposit` runs the real deposit body
-    /// (`session_agent::deposit_answer_session`), and the injected
-    /// connect starts an in-process agent on a scratch socket — the
-    /// spawn double, as #77's auto-start tests use one. `take` then
-    /// reads that agent, so a landed hold really serves the next
-    /// command.
+    /// The transport's hold against an in-process agent (passlane#96):
+    /// `deposit` runs the real deposit body
+    /// (`session_agent::deposit_answer_session`), with the injected
+    /// connect starting a scratch-socket server. The store itself is
+    /// injected because the `AnswerStore` trait is this unit's boundary
+    /// — the rig has always injected the store — while the production
+    /// store's own chain (`AgentAnswerStore` through the real
+    /// `connect_or_start`, only the spawn doubled) has its test in
+    /// session_agent.
     #[cfg(unix)]
     struct SpawningStore {
         /// The socket the doubled agent serves.

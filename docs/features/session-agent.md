@@ -296,11 +296,15 @@ or, on one path, about to drop an approval the approver asked to hold:
   answer is held in;
 - the **interactive hold of a timed-scoped approval** (passlane#96) —
   the fourth deposit path. The approver granted the window on the
-  approval screen, so the pasted answer is held for exactly what
-  remains of it, no question asked. Nothing fails without an agent —
-  the vault is already open — but the hold would be dropped with a
-  warning whose "then try again" races the answer's reuse window; the
-  started agent is what keeps it instead.
+  approval screen, so the pasted answer is held for what remains of it,
+  no question asked. What remains is measured when the deposit starts;
+  the session's own clock begins when the agent accepts it, so a hold
+  that had to start an agent first can end a couple of seconds past
+  the deadline (bounded by the accept wait) — the "Held until" the run
+  prints is the agent's own expiry, never a guess. Nothing fails
+  without an agent — the vault is already open — but the hold would be
+  dropped with a warning whose "then try again" races the answer's
+  reuse window; the started agent is what keeps it instead.
 
 How it starts the daemon:
 

@@ -155,8 +155,36 @@ pub(crate) fn not_running_error() -> Error {
 ///
 /// A live agent short-circuits everything: it is connected and returned.
 pub fn connect_or_start(needed_session_secs: u64) -> Result<AgentClient, Error> {
-    connect_or_start_with(needed_session_secs, &spawn_agent_detached)
+    connect_or_start_with(needed_session_secs, spawn_step())
 }
+
+/// The spawn step [`connect_or_start`] runs: the real detached spawn,
+/// with tests able to stand an in-process server in its place
+/// (`SPAWN_DOUBLE`, passlane#96) so the production deposit chain runs
+/// with only the process-start replaced. Discovery, the boundaries, and
+/// the accept-poll stay production code either way.
+#[cfg(not(test))]
+fn spawn_step() -> &'static (dyn Fn(&AutostartPlan) -> Result<(), String> + Sync) {
+    &spawn_agent_detached
+}
+
+#[cfg(test)]
+fn spawn_step() -> &'static (dyn Fn(&AutostartPlan) -> Result<(), String> + Sync) {
+    SPAWN_DOUBLE
+        .lock()
+        .unwrap()
+        .unwrap_or(&spawn_agent_detached)
+}
+
+/// The test double standing in for the spawned daemon while
+/// [`connect_or_start`] runs (passlane#96): installing one requires
+/// `ENV_MUTEX` in the tests below — the real-spawn tests expect the
+/// real spawn, and this changes what `connect_or_start` does
+/// process-wide. Restored on drop.
+#[cfg(test)]
+static SPAWN_DOUBLE: std::sync::Mutex<
+    Option<&'static (dyn Fn(&AutostartPlan) -> Result<(), String> + Sync)>,
+> = std::sync::Mutex::new(None);
 
 /// What [`connect_or_start_with`] decided to launch.
 #[derive(Clone)]
@@ -1810,6 +1838,30 @@ mod tests {
         }
     }
 
+    /// [`connect_or_start`] with the spawn doubled for as long as this
+    /// lives (passlane#96, review): the production deposit chain then
+    /// runs with only the process-start replaced by an in-process
+    /// server. The caller must hold `ENV_MUTEX` — the real-spawn tests
+    /// below expect the real spawn, and this changes what
+    /// `connect_or_start` does process-wide.
+    struct SpawnDouble;
+
+    impl SpawnDouble {
+        fn install() -> Self {
+            fn serve_step(plan: &AutostartPlan) -> Result<(), String> {
+                serve_like_the_daemon(plan).map(|_| ())
+            }
+            *SPAWN_DOUBLE.lock().unwrap() = Some(&serve_step);
+            SpawnDouble
+        }
+    }
+
+    impl Drop for SpawnDouble {
+        fn drop(&mut self) {
+            *SPAWN_DOUBLE.lock().unwrap() = None;
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_spawned_cap_accommodates_the_request_within_the_hard_cap() {
@@ -2016,6 +2068,48 @@ mod tests {
             err.message,
             not_running_error().message,
             "a missing binary keeps today's message"
+        );
+    }
+
+    /// The production wiring itself, only the spawn doubled (passlane#96,
+    /// review): the store the transport holds in production —
+    /// `AgentAnswerStore` — depositing through `deposit_answer_session`
+    /// and the real `connect_or_start`, whose spawn is an in-process
+    /// server. A regression anywhere in that chain — the store's
+    /// deposit, the connect choice, the auto-start — fails here, where
+    /// the transport-level tests inject the store (their unit boundary)
+    /// and cannot.
+    #[cfg(unix)]
+    #[test]
+    fn the_production_deposit_chain_runs_with_only_the_spawn_doubled() {
+        use crate::phone_key::transport::AnswerStore;
+        let _guard = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _defaults = DefaultSocketDir::new();
+        let _double = SpawnDouble::install();
+        let challenge = "ab".repeat(32);
+        let answer = "07".repeat(20);
+        let expected = [7u8; 20];
+        let until = AnswerStore::deposit(&AgentAnswerStore, "work", &challenge, &answer, 900)
+            .expect("the production store's deposit starts an agent");
+        // The deposit's session really landed — read back through the
+        // production store, which finds the agent the double started.
+        let (held, expiry) = AnswerStore::take(&AgentAnswerStore, "work", &challenge)
+            .expect("the store serves what it landed");
+        assert_eq!(held.as_slice(), expected.as_slice());
+        assert_eq!(expiry, Some(until));
+        assert!(
+            AnswerStore::is_running(&AgentAnswerStore),
+            "the store sees the agent the deposit started"
+        );
+        reset_phone_answer_backing();
+        // The session ends within the granted window plus the
+        // accept-poll budget — the bounded overshoot the docs state.
+        assert!(until > now_secs(), "the session is live: {until}");
+        assert!(
+            until <= now_secs() + 900 + AUTOSTART_ACCEPT_BUDGET.as_secs(),
+            "window plus accept budget bounds the end: {until}"
         );
     }
 

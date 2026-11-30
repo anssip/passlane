@@ -162,7 +162,13 @@ keeps only what remains of the window (the work between the paste and
 the deposit cannot stretch it), a grant whose window has passed is not
 held at all, and an answer a live session already holds is not
 re-deposited. `passlane unlock --session` reports the phone answer's
-own expiry when it is shorter than the password session's.
+own expiry when it is shorter than the password session's. One edge
+remains by design: the remaining window is measured when the deposit
+starts, and the agent's session clock begins when the agent accepts
+the session — so a hold that first starts an agent (passlane#96) can
+end a couple of seconds past the deadline. The "Held until" the run
+prints is the agent's own expiry, which is the truth of when the
+answer stops being served.
 
 With no agent running, the hold starts one — the approver chose the
 window, which is exactly what an empty, memory-only daemon is for
