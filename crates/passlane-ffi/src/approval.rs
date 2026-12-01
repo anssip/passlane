@@ -69,7 +69,7 @@
 //! string that is the wire form in links and QR codes (whitespace is
 //! tolerated, as the CLI's paste path tolerates it).
 //!
-//! [passlane-ios#2]: https://github.com/anssip/passlane-ios/issues/2
+//! [passlane-ios#2]: https://github.com/Northern-Peaks-Development/passlane-ios/issues/2
 
 use std::sync::{Arc, Mutex};
 

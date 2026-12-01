@@ -1,6 +1,6 @@
 # passlane-approval
 
-Message format and crypto for the [passlane](https://github.com/anssip/passlane)
+Message format and crypto for the [passlane](https://github.com/Northern-Peaks-Development/passlane)
 approval protocol — the shared implementation behind **phone-as-key** vault
 unlocking and **agent approvals**.
 
@@ -23,5 +23,5 @@ cargo test                # unit + property + flow + vector tests
 cargo run --example gen-vectors
 ```
 
-Tracking: [passlane#49](https://github.com/anssip/passlane/issues/49).
+Tracking: [passlane#49](https://github.com/Northern-Peaks-Development/passlane/issues/49).
 License: GPL-3.0-or-later.

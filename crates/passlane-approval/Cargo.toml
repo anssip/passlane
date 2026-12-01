@@ -6,7 +6,7 @@ rust-version = "1.89"
 authors = ["Anssi Piirainen <anssip@email.com>"]
 license = "GPL-3.0-or-later"
 description = "Message format and crypto for the passlane approval protocol (phone-as-key, agent approvals)"
-repository = "https://github.com/anssip/passlane"
+repository = "https://github.com/Northern-Peaks-Development/passlane"
 keywords = ["passlane", "approval", "hpke", "cryptography"]
 categories = ["cryptography"]
 

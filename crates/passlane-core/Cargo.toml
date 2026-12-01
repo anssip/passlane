@@ -6,7 +6,7 @@ rust-version = "1.89"
 authors = ["Anssi Piirainen <anssip@email.com>"]
 license = "GPL-3.0-or-later"
 description = "Platform-independent passlane core: the KeePass-backed vault, password generator and hardware-key logic"
-repository = "https://github.com/anssip/passlane"
+repository = "https://github.com/Northern-Peaks-Development/passlane"
 keywords = ["keepass", "password-manager", "vault"]
 categories = ["cryptography"]
 

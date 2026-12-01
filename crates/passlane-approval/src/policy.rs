@@ -49,7 +49,7 @@ pub struct Policy {
     /// unlock requests offer), the session agent's default cap, and
     /// the app's scope-picker label all track this value.
     ///
-    /// [passlane-ios PLAN §3.2]: https://github.com/anssip/passlane-ios/blob/main/PLAN.md
+    /// [passlane-ios PLAN §3.2]: https://github.com/Northern-Peaks-Development/passlane-ios/blob/main/PLAN.md
     pub max_session_secs: u64,
 }
 impl Default for Policy {
