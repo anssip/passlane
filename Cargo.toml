@@ -11,8 +11,8 @@ authors = ["Anssi Piirainen <anssip@email.com>"]
 license = "GPL-3.0-or-later"
 description = "A password manager and authenticator for the command line"
 readme = "README.md"
-homepage = "https://github.com/anssip/passlane"
-repository = "https://github.com/anssip/passlane"
+homepage = "https://github.com/Northern-Peaks-Development/passlane"
+repository = "https://github.com/Northern-Peaks-Development/passlane"
 keywords = [
     "keepass",
     "password-manager",

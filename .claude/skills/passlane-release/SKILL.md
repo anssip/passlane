@@ -93,7 +93,7 @@ cargo update -p passlane --precise X.Y.Z 2>/dev/null || cargo build
 
 `README.md` has a `## Latest release` section just below the intro (before `## Features`) that
 highlights what's in the newest version. Replace its contents with the new version: a
-`### [X.Y.Z](https://github.com/anssip/passlane/releases/tag/vX.Y.Z)` heading followed by the same
+`### [X.Y.Z](https://github.com/Northern-Peaks-Development/passlane/releases/tag/vX.Y.Z)` heading followed by the same
 bullets as the changelog section from step 4. Keep the closing
 `See the [full changelog](CHANGELOG.md) for earlier releases.` line.
 

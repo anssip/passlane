@@ -67,7 +67,7 @@ password prompt and no keychain write happens until the session ends.
 The one-hour tier is a deliberate decision (passlane#94): the first
 15-minute tier was shorter than a desk work session, and timed sessions
 are the normal mode for unattended work ([passlane-ios PLAN
-§3.2](https://github.com/anssip/passlane-ios/blob/main/PLAN.md)). The
+§3.2](https://github.com/Northern-Peaks-Development/passlane-ios/blob/main/PLAN.md)). The
 trade-off: for the window's duration, a held answer opens the vault
 without re-asking — the cap is exactly the width of that door. The cap
 is a hard ceiling of **8 hours** even when configured higher:

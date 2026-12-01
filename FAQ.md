@@ -29,7 +29,7 @@ open the link, approve, paste the response back (or let the session agent
 hold it).
 
 The iOS app (see the
-[passlane-ios plan](https://github.com/anssip/passlane-ios/blob/main/PLAN.md))
+[passlane-ios plan](https://github.com/Northern-Peaks-Development/passlane-ios/blob/main/PLAN.md))
 later replaces the page with a native service — Secure Enclave, Face ID,
 universal links. It is an upgrade to the same protocol, not a prerequisite:
 the vault, the factor and the recovery sheet stay the same.
@@ -139,4 +139,4 @@ a backup of that secret — which is exactly what the recovery sheet is.
   [docs/features/session-agent.md](docs/features/session-agent.md)
 - The protocol: [crates/passlane-approval/SPEC.md](crates/passlane-approval/SPEC.md)
 - The iOS app plan:
-  [passlane-ios/PLAN.md](https://github.com/anssip/passlane-ios/blob/main/PLAN.md)
+  [passlane-ios/PLAN.md](https://github.com/Northern-Peaks-Development/passlane-ios/blob/main/PLAN.md)

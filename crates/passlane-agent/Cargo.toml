@@ -6,8 +6,8 @@ rust-version = "1.89"
 authors = ["Anssi Piirainen <anssip@email.com>"]
 license = "GPL-3.0-or-later"
 description = "ssh-agent-style session agent for passlane: holds vault unlock approvals in memory only"
-repository = "https://github.com/anssip/passlane"
-homepage = "https://github.com/anssip/passlane"
+repository = "https://github.com/Northern-Peaks-Development/passlane"
+homepage = "https://github.com/Northern-Peaks-Development/passlane"
 
 [dependencies]
 # The session model reuses the approval protocol's `Scope` (once / timed)

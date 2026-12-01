@@ -12,7 +12,7 @@ Passlane is written in Rust.
 
 ## Latest release
 
-### [v4.0.0](https://github.com/anssip/passlane/releases/tag/v4.0.0)
+### [v4.0.0](https://github.com/Northern-Peaks-Development/passlane/releases/tag/v4.0.0)
 
 - Add multi-vault support: manage any number of named vaults (`vault add`, `vault list`, `vault use`, `vault remove`, `vault rename`, `vault info`), switch with the global `--vault <NAME>` flag or `PASSLANE_VAULT` env var, and track the active vault. All entry types (credentials, payment cards, notes, TOTP) can now live in any vault. The pre-multi-vault config is migrated automatically on first run (main vault → `default`, TOTP vault → `totp`); `unlock -o`/`passwd -o` remain as legacy aliases for `--vault totp`
 - Add hardware key (YubiKey) challenge-response as an additional unlock factor for the main vault
@@ -139,7 +139,7 @@ The REPL supports **tab completion** for commands and types, and **command histo
 
 ## Installation
 
-1. Download the [latest release](https://github.com/anssip/passlane/releases)
+1. Download the [latest release](https://github.com/Northern-Peaks-Development/passlane/releases)
 2. Unpack the archive
 3. Place the unarchived binary `passlane` to your $PATH
 
@@ -156,13 +156,13 @@ The REPL supports **tab completion** for commands and types, and **command histo
 Run with nix - following launches the interactive REPL:
 
 ```bash
-nix run github:anssip/passlane
+nix run github:Northern-Peaks-Development/passlane
 ```
 
 To generate a password directly:
 
 ```bash
-nix run github:anssip/passlane -- gen
+nix run github:Northern-Peaks-Development/passlane -- gen
 ```
 
 See below for more information on how to use the CLI.
@@ -240,7 +240,7 @@ KeepassXC's database security settings. On Linux, USB access to the key requires
 
 Instead of a USB key, the challenge-response secret can live on your phone — paired with the
 passlane app through `passlane approvals pair` — or on the device running the [approval
-page](https://github.com/anssip/passlane/tree/master/page) you pin with `passlane approvals
+page](https://github.com/Northern-Peaks-Development/passlane/tree/master/page) you pin with `passlane approvals
 enroll`. The secret is generated there and never exists on this computer; every open and save of
 the vault asks that device for an approval (a QR code to scan, or a link to relay), answered from
 anywhere:
