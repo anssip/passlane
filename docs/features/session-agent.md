@@ -311,10 +311,12 @@ or, on one path, about to drop an approval the approver asked to hold:
 How it starts the daemon:
 
 - the `passlane-agent` binary is located **next to the running `passlane`
-  executable** first (a `~/bin/passlane` symlink into a `target/release`
-  checkout finds the `passlane-agent` beside the real binary), then on
-  `PATH`; `$PASSLANE_AGENT_BIN` overrides the lookup when it names an
-  executable;
+  executable** first — beside the real file once symlinks are resolved
+  (a `~/bin/passlane` symlink into a `target/release` checkout finds the
+  `passlane-agent` beside the real binary), then beside the path it was
+  started through — then on `PATH`. `$PASSLANE_AGENT_BIN` overrides the
+  lookup and is authoritative: when it names no executable, nothing is
+  started;
 - it is spawned **detached** — its own process group, so it survives the
   closing terminal — with stdio appended to `~/.passlane/agent.log` and
   **no other file descriptor inherited**: a daemon that outlives its
@@ -344,8 +346,11 @@ The boundaries that make auto-start safe:
   for setups where launchd/systemd own the daemon and a second,
   privately-started one is unwanted. A live socket short-circuits
   everything regardless.
-- **A missing binary degrades** to today's "start it with
-  'passlane-agent'" message, unchanged — no surprise downloads.
+- **A missing binary degrades** to an error — no surprise downloads —
+  that says `passlane-agent` was not found, lists where it was looked
+  for, and names `PASSLANE_AGENT_BIN`. Each refusal names its own cause
+  (auto-start turned off, no private runtime directory, no binary)
+  instead of a shared "start it with 'passlane-agent'".
 
 launchd/systemd setups are unaffected: a running unit's socket answers
 before any spawn is considered, and a pinned-socket unit exports
