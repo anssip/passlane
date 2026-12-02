@@ -111,6 +111,10 @@ needs it:
   Ctrl+U still correct a mistyped line; the terminal leaves canonical
   mode for the read, so a paste longer than the kernel's line buffer
   (1024 bytes on macOS — a pairing response is longer) arrives whole.
+  This is the behavior on Unix builds (macOS, Linux), where the read
+  is done through termios. A non-Unix build (Windows) has no such
+  path and keeps the line-editor prompt: there the paste is echoed,
+  redrawn as before, and lands in scrollback.
   Ceremonies announce their approval count up front (an enrollment is
   "one approval: create the key — answering it re-keys the vault"), and
   the approval page labels each response with the request it answers and

@@ -161,8 +161,9 @@ pending requests (`approval_pending.json`). See
    (assertion over the exact envelope bytes).
 4. `passlane approve --response '<blob>'` (or `--response @file`; or,
    at a terminal, plain `passlane approve`, which asks for the response
-   at a prompt that does not echo it — the blob then never passes
-   through the shell's line editor or history)
+   at a prompt that does not echo it on Unix builds — the blob then
+   never passes through the shell's line editor or history; a Windows
+   build prompts with the echoing line editor)
    verifies the reply — pinned keys, replay store, and the reply's
    request id must match a pending request — and releases it: an `Allow`
    becomes a **single-use grant** for exactly that entry and field.
