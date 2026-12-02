@@ -123,7 +123,10 @@ impl PastedLine {
     /// material until recognized otherwise.
     fn clear(&mut self) {
         use zeroize::Zeroize;
+        // `Vec::zeroize` scrubs and empties; the explicit clear states
+        // the part the next paste depends on.
         self.bytes.zeroize();
+        self.bytes.clear();
     }
 
     /// The line read: trimmed, `None` when nothing but whitespace came.
@@ -198,7 +201,12 @@ mod terminal {
             // is read as a byte and cancels the prompt, instead of
             // killing the process with the terminal left silent.
             silent.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG);
-            // Enter arrives as a line feed whatever the terminal sends.
+            // Enter arrives as a line feed whatever the terminal sends
+            // — and it does arrive: an inherited IGNCR (`stty igncr`)
+            // would discard the carriage return before ICRNL sees it and
+            // leave the prompt waiting forever, and INLCR would turn a
+            // pasted line feed into a carriage return.
+            silent.c_iflag &= !(libc::IGNCR | libc::INLCR);
             silent.c_iflag |= libc::ICRNL;
             silent.c_cc[libc::VMIN] = 1;
             silent.c_cc[libc::VTIME] = 0;
@@ -320,6 +328,20 @@ mod tests {
         assert_eq!(read("abé\x7f\x08\n".as_bytes()).as_deref(), Some("a"));
         assert_eq!(read(b"\x7f\x7fa\n").as_deref(), Some("a"));
         assert_eq!(read(b"wrong paste\x15right\n").as_deref(), Some("right"));
+    }
+
+    #[test]
+    fn after_ctrl_u_the_line_starts_empty() {
+        let mut line = PastedLine::new();
+        for byte in *b"wrong paste" {
+            line.feed(byte);
+        }
+        assert_eq!(line.feed(0x15), Step::Continue);
+        assert!(line.bytes.is_empty(), "nothing of the old line is left");
+        for byte in *b"right" {
+            line.feed(byte);
+        }
+        assert_eq!(line.finish().as_deref(), Some("right"));
     }
 
     #[test]
