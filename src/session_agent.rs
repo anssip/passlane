@@ -53,7 +53,8 @@ pub(crate) const DEPOSIT_SESSION_SECS: u32 = 3600;
 pub const AUTOSTART_ENV: &str = "PASSLANE_AGENT_AUTOSTART";
 
 /// Names the `passlane-agent` binary [`connect_or_start`] spawns,
-/// overriding discovery (sibling of the CLI, then `PATH`). Tests point
+/// overriding discovery (beside the CLI's real file, beside the path it
+/// was started through, then `PATH`). Tests point
 /// it at a stub; an explicit value that names no executable simply means
 /// "no binary found".
 pub(crate) const AGENT_BIN_ENV: &str = "PASSLANE_AGENT_BIN";
@@ -125,6 +126,73 @@ pub(crate) fn not_running_error() -> Error {
     )
 }
 
+/// No agent, and auto-start is opted out of: the daemon is someone
+/// else's to start, so say that this is why none was started.
+fn autostart_opted_out_error() -> Error {
+    Error::new(&format!(
+        "The passlane session agent is not running, and starting it automatically is turned \
+         off ({AUTOSTART_ENV} is set to off). Start it with 'passlane-agent' (see \
+         docs/features/session-agent.md for autostart setup), or unset {AUTOSTART_ENV}, \
+         then try again."
+    ))
+}
+
+/// No agent, and nowhere private to put its socket: starting
+/// `passlane-agent` by hand would fail the same way, so name the cause.
+fn no_runtime_dir_error() -> Error {
+    Error::new(&format!(
+        "The passlane session agent is not running, and it cannot be started automatically: \
+         there is no private per-user directory for its socket (XDG_RUNTIME_DIR or TMPDIR \
+         must name a directory only you can write to). Fix that, or start 'passlane-agent \
+         --socket <path>' yourself and set {} to the same path, then try again.",
+        passlane_agent::SOCKET_ENV
+    ))
+}
+
+/// Why no `passlane-agent` binary could be found, kept so the refusal
+/// can say what was looked for and where (passlane#99).
+#[derive(Debug, PartialEq, Eq)]
+enum MissingBinary {
+    /// `PASSLANE_AGENT_BIN` is authoritative and names no executable.
+    Override(PathBuf),
+    /// Discovery found nothing: the places beside the CLI that were
+    /// tried, in order; `PATH` was searched after them.
+    Undiscovered { beside: Vec<PathBuf> },
+}
+
+impl MissingBinary {
+    fn into_error(self) -> Error {
+        let head = "The passlane session agent is not running, and it could not be started \
+                    automatically";
+        match self {
+            MissingBinary::Override(named) => Error::new(&format!(
+                "{head}: {AGENT_BIN_ENV} names '{}', which is not an executable file{}. Point \
+                 {AGENT_BIN_ENV} at the passlane-agent binary (or unset it to look beside \
+                 passlane and on PATH), then try again.",
+                named.display(),
+                if named.components().count() > 1 {
+                    ""
+                } else {
+                    " on PATH"
+                },
+            )),
+            MissingBinary::Undiscovered { beside } => {
+                let mut looked: Vec<String> = beside
+                    .iter()
+                    .map(|path| format!("'{}'", path.display()))
+                    .collect();
+                looked.push("on PATH".into());
+                Error::new(&format!(
+                    "{head}: no 'passlane-agent' executable was found (looked for {}). Install \
+                     passlane-agent beside passlane or on PATH, or set {AGENT_BIN_ENV} to its \
+                     full path, then try again.",
+                    looked.join(", then "),
+                ))
+            }
+        }
+    }
+}
+
 /// Connect to the agent, starting one when none is running and that is
 /// allowed (passlane#77). Used wherever the CLI is otherwise about to
 /// fail with "the session agent is not running": `unlock --session`, the
@@ -150,8 +218,13 @@ pub(crate) fn not_running_error() -> Error {
 ///   hard cap): an auto-started default-cap agent that then refuses the
 ///   `unlock --session 3600` that spawned it would be a terrible
 ///   first-run experience.
-/// - **A missing binary degrades** to today's message, unchanged — no
-///   surprise downloads.
+/// - **A missing binary degrades** to an error — no surprise downloads —
+///   that says the binary was not found, where it was looked for, and
+///   how to name it (passlane#99).
+///
+/// Each refusal says what is actually missing (passlane#99): "start it
+/// with 'passlane-agent'" alone sends the reader to start something the
+/// CLI could not find either.
 ///
 /// A live agent short-circuits everything: it is connected and returned.
 pub fn connect_or_start(needed_session_secs: u64) -> Result<AgentClient, Error> {
@@ -228,16 +301,23 @@ fn connect_or_start_with(
         Err(e) => return Err(to_error(e)),
     }
     if !auto_start_permitted() {
-        return Err(not_running_error());
+        return Err(if autostart_opted_out() {
+            autostart_opted_out_error()
+        } else {
+            // Not a Unix-socket platform (a configured socket never gets
+            // here on Unix: it is `NotListening` above).
+            not_running_error()
+        });
     }
     let Some(socket) = passlane_agent::default_socket_path() else {
         // No private per-user runtime directory: an agent we spawned
         // could not find the socket either.
-        return Err(not_running_error());
+        return Err(no_runtime_dir_error());
     };
-    let Some(binary) = find_agent_binary() else {
+    let binary = match find_agent_binary() {
+        Ok(binary) => binary,
         // Graceful degradation, no surprise downloads (passlane#77).
-        return Err(not_running_error());
+        Err(missing) => return Err(missing.into_error()),
     };
     let plan = AutostartPlan {
         binary,
@@ -320,7 +400,7 @@ fn auto_start_permitted() -> bool {
 pub fn autostart_ready() -> bool {
     auto_start_permitted()
         && passlane_agent::default_socket_path().is_some()
-        && find_agent_binary().is_some()
+        && find_agent_binary().is_ok()
 }
 
 /// Whether `PASSLANE_AGENT_AUTOSTART` opts out of auto-start.
@@ -352,36 +432,89 @@ fn autostart_cap(needed_session_secs: u64) -> u64 {
 }
 
 /// Where the `passlane-agent` binary is: `$PASSLANE_AGENT_BIN` when it
-/// names an executable, else a sibling of this executable
-/// (`~/bin/passlane` finds the `target/release/passlane-agent` it was
-/// installed beside), else `PATH`. The override is authoritative — a
-/// value that names no executable means "no binary found"; it does not
-/// silently fall through to a discovered one — and a slashless override
-/// is resolved through `PATH`, exactly what spawning it would execute,
-/// so the file that was checked is the file that runs.
-fn find_agent_binary() -> Option<PathBuf> {
+/// names an executable, else beside this executable, else `PATH`.
+///
+/// "Beside this executable" is tried twice (passlane#99): first beside
+/// the **real file** — `std::env::current_exe` does not resolve symlinks
+/// on every platform (macOS returns the path the process was started
+/// through), so a `~/bin/passlane` symlink into a `target/release`
+/// checkout must be followed to find the `passlane-agent` built there —
+/// then beside the path as started, for an install that links both
+/// binaries into one directory from different places.
+///
+/// The override is authoritative — a value that names no executable
+/// means "no binary found"; it does not silently fall through to a
+/// discovered one — and a slashless override is resolved through `PATH`,
+/// exactly what spawning it would execute, so the file that was checked
+/// is the file that runs.
+///
+/// `Err` carries what was looked for, so the refusal can say it.
+fn find_agent_binary() -> Result<PathBuf, MissingBinary> {
     if let Some(named) = std::env::var_os(AGENT_BIN_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
     {
-        if named
+        let found = if named
             .as_os_str()
             .to_string_lossy()
             .contains(std::path::MAIN_SEPARATOR)
         {
-            return is_executable_file(&named).then_some(named);
-        }
-        return find_on_path(named.as_os_str());
+            is_executable_file(&named).then(|| named.clone())
+        } else {
+            find_on_path(named.as_os_str())
+        };
+        return found.ok_or(MissingBinary::Override(named));
     }
     let name = std::ffi::OsStr::new("passlane-agent");
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(sibling) = exe.parent().map(|dir| dir.join(name))
-        && is_executable_file(&sibling)
-    {
-        return Some(sibling);
+    let beside = running_exe()
+        .map(|exe| sibling_candidates(&exe, name))
+        .unwrap_or_default();
+    if let Some(sibling) = beside.iter().find(|path| is_executable_file(path)) {
+        return Ok(sibling.clone());
     }
-    find_on_path(name)
+    find_on_path(name).ok_or(MissingBinary::Undiscovered { beside })
 }
+
+/// Where `name` would sit beside the executable at `exe`: next to the
+/// file `exe` resolves to, then next to `exe` as given — one entry when
+/// the two are the same directory.
+fn sibling_candidates(exe: &std::path::Path, name: &std::ffi::OsStr) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(2);
+    let resolved = std::fs::canonicalize(exe).ok();
+    for path in [resolved.as_deref(), Some(exe)].into_iter().flatten() {
+        if let Some(sibling) = path.parent().map(|dir| dir.join(name))
+            && !candidates.contains(&sibling)
+        {
+            candidates.push(sibling);
+        }
+    }
+    candidates
+}
+
+/// The path this process was started through, as the platform reports
+/// it — a symlink is not necessarily resolved.
+#[cfg(not(test))]
+fn running_exe() -> Option<PathBuf> {
+    std::env::current_exe().ok()
+}
+
+/// As above, with tests able to stand a path of their own in its place
+/// (`EXE_DOUBLE`): the test binary cannot be started through a symlink
+/// from inside itself.
+#[cfg(test)]
+fn running_exe() -> Option<PathBuf> {
+    EXE_DOUBLE
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(|| std::env::current_exe().ok())
+}
+
+/// The path [`running_exe`] reports while a test stands one in
+/// (passlane#99). Installing one requires `ENV_MUTEX`, like every other
+/// process-wide input of the lookup.
+#[cfg(test)]
+static EXE_DOUBLE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 /// The first executable `name` on `PATH`, if any — the same file
 /// `Command::new(name)` would run.
@@ -2010,11 +2143,12 @@ mod tests {
     /// The refusals the interactive hold's deposit meets (passlane#96):
     /// a socket named by `PASSLANE_AGENT_SOCK` that nothing serves, a
     /// missing binary, an opted-out environment. Nothing is spawned, and
-    /// each refusal is exactly today's error — the warning the CLI shows
-    /// under "the approval was not held" stays as it was.
+    /// each refusal is the error `connect_or_start` gives for its case —
+    /// what the CLI shows under "the approval was not held" names what is
+    /// actually missing (passlane#99).
     #[cfg(unix)]
     #[test]
-    fn the_timed_holds_deposit_refusals_keep_todays_errors() {
+    fn the_timed_holds_deposit_refusals_say_what_is_missing() {
         let _guard = ENV_MUTEX
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2047,8 +2181,7 @@ mod tests {
         );
         drop(named);
 
-        // The opt-out and the missing binary: today's not-running
-        // message, verbatim.
+        // The opt-out and the missing binary: each its own message.
         let _defaults = DefaultSocketDir::new();
         let opt_out = EnvVar::set(AUTOSTART_ENV, "0");
         let err = deposit_answer_session_with(
@@ -2061,8 +2194,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err.message,
-            not_running_error().message,
-            "PASSLANE_AGENT_AUTOSTART=0 keeps today's message"
+            autostart_opted_out_error().message,
+            "PASSLANE_AGENT_AUTOSTART=0 says auto-start is off"
         );
         drop(opt_out);
 
@@ -2077,8 +2210,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err.message,
-            not_running_error().message,
-            "a missing binary keeps today's message"
+            MissingBinary::Override("/nonexistent/passlane-agent-stub".into())
+                .into_error()
+                .message,
+            "a missing binary says the binary is what is missing"
         );
     }
 
@@ -2265,7 +2400,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn opting_out_restores_todays_error() {
+    fn opting_out_is_refused_as_an_opt_out() {
         let _guard = ENV_MUTEX
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2278,10 +2413,13 @@ mod tests {
         })
         .unwrap_err();
         assert!(!spawned.load(Ordering::SeqCst), "nothing was spawned");
-        assert_eq!(
-            err.message,
-            not_running_error().message,
-            "PASSLANE_AGENT_AUTOSTART=0 gives today's message unchanged"
+        assert_eq!(err.message, autostart_opted_out_error().message);
+        assert!(
+            err.message.contains("is not running")
+                && err.message.contains("PASSLANE_AGENT_AUTOSTART")
+                && err.message.contains("'passlane-agent'"),
+            "the opt-out is named, and starting the agent is still the fix: {}",
+            err.message
         );
         // The spelling of the opt-out is lenient, the effect is not.
         for spelling in ["false", "NO", " off "] {
@@ -2292,7 +2430,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_missing_binary_degrades_to_todays_error() {
+    fn a_missing_override_binary_is_refused_by_name() {
         let _guard = ENV_MUTEX
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2306,11 +2444,226 @@ mod tests {
         })
         .unwrap_err();
         assert!(!spawned.load(Ordering::SeqCst), "nothing was spawned");
-        assert_eq!(
-            err.message,
-            not_running_error().message,
-            "a missing binary gives today's message unchanged"
+        assert!(
+            err.message.contains("PASSLANE_AGENT_BIN names '/nonexistent/passlane-agent-stub'")
+                && err.message.contains("not an executable file"),
+            "the override that names nothing is what the refusal reports: {}",
+            err.message
         );
+        assert!(
+            !err.message.contains("Start it with"),
+            "it does not send the reader to start what the CLI could not find: {}",
+            err.message
+        );
+        assert!(!autostart_ready(), "and nothing is offered to be held");
+
+        // A slashless override is looked up on PATH, and says so.
+        let _bare = EnvVar::set(AGENT_BIN_ENV, "passlane-agent-no-such-stub");
+        let err = connect_or_start_with(900, &|_| panic!("nothing to spawn")).unwrap_err();
+        assert!(
+            err.message
+                .contains("names 'passlane-agent-no-such-stub', which is not an executable file on PATH"),
+            "{}",
+            err.message
+        );
+    }
+
+    /// A `passlane` and a `passlane-agent` laid out as the report has
+    /// them (passlane#99): the real binaries side by side in one
+    /// directory, and a `passlane` symlink to the CLI in another that
+    /// holds no agent. While it lives, the lookup believes the process
+    /// was started through that symlink — what `current_exe` reports on
+    /// macOS — with no override and nothing on `PATH`. Hold `ENV_MUTEX`.
+    #[cfg(unix)]
+    struct SymlinkedInstall {
+        dir: tempfile::TempDir,
+        _bin: EnvVar,
+        _path: EnvVar,
+    }
+
+    #[cfg(unix)]
+    impl SymlinkedInstall {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let release = dir.path().join("target/release");
+            let bin = dir.path().join("bin");
+            let empty = dir.path().join("empty-path");
+            for d in [&release, &bin, &empty] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            for name in ["passlane", "passlane-agent"] {
+                executable(&release.join(name));
+            }
+            std::os::unix::fs::symlink(release.join("passlane"), bin.join("passlane")).unwrap();
+            let _bin = EnvVar::remove(AGENT_BIN_ENV);
+            let _path = EnvVar::set("PATH", &empty);
+            *EXE_DOUBLE.lock().unwrap() = Some(bin.join("passlane"));
+            Self { dir, _bin, _path }
+        }
+
+        /// The agent beside the real CLI, as the lookup reports it.
+        fn real_agent(&self) -> PathBuf {
+            self.dir
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("target/release/passlane-agent")
+        }
+
+        /// Where an agent would sit beside the symlink.
+        fn agent_beside_the_symlink(&self) -> PathBuf {
+            self.dir.path().join("bin/passlane-agent")
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for SymlinkedInstall {
+        fn drop(&mut self) {
+            *EXE_DOUBLE.lock().unwrap() = None;
+        }
+    }
+
+    #[cfg(unix)]
+    fn executable(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The report itself (passlane#99): started through a symlink, the
+    /// agent beside the *real* binary is the one that is found and
+    /// spawned — the lookup resolves the link before taking the sibling.
+    #[cfg(unix)]
+    #[test]
+    fn the_binary_is_found_beside_the_real_file_of_a_symlinked_cli() {
+        let _guard = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _defaults = DefaultSocketDir::new();
+        let install = SymlinkedInstall::new();
+        assert_eq!(find_agent_binary(), Ok(install.real_agent()));
+
+        let plans = Mutex::new(Vec::new());
+        connect_or_start_with(900, &|plan| {
+            plans.lock().unwrap().push(plan.clone());
+            serve_like_the_daemon(plan).map(|_| ())
+        })
+        .expect("the agent beside the real binary is started");
+        let plans = plans.into_inner().unwrap();
+        assert_eq!(plans.len(), 1, "exactly one spawn");
+        assert_eq!(plans[0].binary, install.real_agent());
+    }
+
+    /// The deposit-offer's gate (passlane#99): through a symlinked CLI
+    /// an agent can be started, so offering to hold an approval is
+    /// honest — it used to be silently never asked in this setup.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_cli_is_ready_to_auto_start() {
+        let _guard = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _defaults = DefaultSocketDir::new();
+        let install = SymlinkedInstall::new();
+        assert!(autostart_ready(), "the offer can be made");
+
+        // Not because anything at all passes: with no agent anywhere the
+        // offer is withheld.
+        std::fs::remove_file(install.real_agent()).unwrap();
+        assert!(!autostart_ready(), "no agent to start, nothing to offer");
+    }
+
+    /// The order of the two "beside" candidates: the real file's
+    /// directory first, then the directory the CLI was started through —
+    /// which still serves an install that links both binaries into one
+    /// directory from different places.
+    #[cfg(unix)]
+    #[test]
+    fn the_unresolved_directory_is_the_second_candidate() {
+        let _guard = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _defaults = DefaultSocketDir::new();
+        let install = SymlinkedInstall::new();
+        executable(&install.agent_beside_the_symlink());
+        assert_eq!(
+            find_agent_binary(),
+            Ok(install.real_agent()),
+            "beside the real file wins"
+        );
+        std::fs::remove_file(install.real_agent()).unwrap();
+        assert_eq!(
+            find_agent_binary(),
+            Ok(install.agent_beside_the_symlink()),
+            "then beside the path the CLI was started through"
+        );
+        assert_eq!(
+            sibling_candidates(
+                &install.real_agent().with_file_name("passlane"),
+                std::ffi::OsStr::new("passlane-agent")
+            ),
+            vec![install.real_agent()],
+            "an unlinked CLI has one place beside it, named once"
+        );
+    }
+
+    /// No binary anywhere (passlane#99): the refusal says the binary was
+    /// not found, names every place it was looked for, and names the
+    /// override — it does not tell the reader to start what the CLI
+    /// could not find either.
+    #[cfg(unix)]
+    #[test]
+    fn a_binary_found_nowhere_is_refused_with_where_it_was_looked_for() {
+        let _guard = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _defaults = DefaultSocketDir::new();
+        let install = SymlinkedInstall::new();
+        std::fs::remove_file(install.real_agent()).unwrap();
+        let err = connect_or_start_with(900, &|plan| panic!("nothing to spawn: {plan}"))
+            .unwrap_err();
+        for expected in [
+            "is not running".to_string(),
+            "no 'passlane-agent' executable was found".to_string(),
+            format!("'{}'", install.real_agent().display()),
+            format!("'{}'", install.agent_beside_the_symlink().display()),
+            "then on PATH".to_string(),
+            "PASSLANE_AGENT_BIN".to_string(),
+        ] {
+            assert!(
+                err.message.contains(&expected),
+                "missing {expected:?}: {}",
+                err.message
+            );
+        }
+        assert!(
+            !err.message.contains("Start it with"),
+            "{}",
+            err.message
+        );
+    }
+
+    /// No private runtime directory (passlane#99): its own refusal — an
+    /// agent started by hand would not find a socket path either.
+    #[cfg(unix)]
+    #[test]
+    fn no_private_runtime_directory_is_refused_as_such() {
+        let _guard = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _defaults = DefaultSocketDir::new();
+        let _xdg = EnvVar::remove("XDG_RUNTIME_DIR");
+        let _tmp = EnvVar::remove("TMPDIR");
+        let err = connect_or_start_with(900, &|plan| panic!("nothing to spawn: {plan}"))
+            .unwrap_err();
+        assert_eq!(err.message, no_runtime_dir_error().message);
+        assert!(
+            err.message.contains("no private per-user directory")
+                && err.message.contains("PASSLANE_AGENT_SOCK"),
+            "{}",
+            err.message
+        );
+        assert!(!autostart_ready());
     }
 
     /// With no override, the binary is looked up beside nothing (the
