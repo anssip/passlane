@@ -56,6 +56,14 @@ impl PastedLine {
     }
 
     fn feed(&mut self, byte: u8) -> Step {
+        // Enter and Ctrl+C always mean what they say: neither is ever
+        // part of an escape sequence, so one that follows a lone Escape
+        // keypress or a cut-off sequence ends that sequence instead of
+        // being swallowed by it — the prompt must never be left waiting
+        // on a line the person has ended, or refuse to cancel.
+        if matches!(byte, b'\n' | b'\r' | 0x03) {
+            self.escape = Escape::None;
+        }
         match self.escape {
             Escape::Started => {
                 self.escape = match byte {
@@ -322,6 +330,32 @@ mod tests {
             read(b"\x1b[200~blob\x1b[201~\x1b[A\x1bOB\t\x07-tail\n").as_deref(),
             Some("blob-tail")
         );
+    }
+
+    #[test]
+    fn enter_and_ctrl_c_are_never_swallowed_by_an_escape_sequence() {
+        // A lone Escape keypress, a cut-off CSI and a cut-off SS3, each
+        // followed by Enter: the line ends there, with what was typed.
+        for cut_off in [&b"\x1b"[..], b"\x1b[", b"\x1b[20", b"\x1bO"] {
+            for enter in [b'\n', b'\r'] {
+                let mut input = b"blob".to_vec();
+                input.extend_from_slice(cut_off);
+                input.push(enter);
+                let mut rest: &[u8] = &input;
+                assert_eq!(read_line_from(&mut rest).as_deref(), Some("blob"));
+                assert!(rest.is_empty(), "the Enter ended the line");
+            }
+            // And Ctrl+C still cancels.
+            let mut input = b"blob".to_vec();
+            input.extend_from_slice(cut_off);
+            input.extend_from_slice(b"\x03more\n");
+            assert_eq!(read(&input), None);
+        }
+        // The sequence is over: what follows the next line is not eaten.
+        let mut line = PastedLine::new();
+        assert_eq!(line.feed(0x1b), Step::Continue);
+        assert_eq!(line.feed(b'\r'), Step::Done);
+        assert_eq!(line.escape, Escape::None);
     }
 
     #[test]
