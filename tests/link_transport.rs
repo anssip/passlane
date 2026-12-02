@@ -276,6 +276,121 @@ impl Scratch {
     }
 }
 
+/// What a run of the binary on a pseudo-terminal left behind.
+#[cfg(unix)]
+struct PtyRun {
+    /// Every byte the binary wrote to the terminal — what a terminal
+    /// emulator would have rendered.
+    screen: String,
+    success: bool,
+    /// Whether the terminal echoes and assembles lines again afterwards.
+    terminal_restored: bool,
+}
+
+#[cfg(unix)]
+impl Scratch {
+    /// Run the binary with a terminal `cols` wide on stdin, stdout and
+    /// stderr, and paste `paste` (ended with Enter) once `prompt` has
+    /// been written — the way a person at the prompt does.
+    fn run_in_pty(&self, args: &[&str], cols: u16, prompt: &str, paste: &str) -> PtyRun {
+        use std::fs::File;
+        use std::io::Read as _;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::process::Stdio;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let (mut master, slave) = {
+            let (mut master, mut slave) = (0, 0);
+            let size = libc::winsize {
+                ws_row: 40,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: openpty fills in the two descriptors, which are
+            // owned from here on; the size is read, never written.
+            let opened = unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &size as *const _ as *mut _,
+                )
+            };
+            assert_eq!(opened, 0, "a pseudo-terminal is available");
+            unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
+        };
+        let end = |fd: &OwnedFd| Stdio::from(fd.try_clone().expect("the terminal's descriptor"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_passlane"))
+            .args(args)
+            .env("HOME", self.keeper.path().join("home"))
+            .env("PASSLANE_APPROVALS_DIR", &self.dir)
+            .env(
+                "PASSLANE_APPROVAL_LOG",
+                self.dir.join("approvals.log").to_string_lossy().as_ref(),
+            )
+            .env_remove("PASSLANE_VAULT")
+            .stdin(end(&slave))
+            .stdout(end(&slave))
+            .stderr(end(&slave))
+            .spawn()
+            .expect("the passlane binary starts");
+
+        // The terminal's side: collect what is written until the last
+        // writer is gone (the read then fails or ends).
+        let screen = Arc::new(Mutex::new(Vec::new()));
+        let reader = {
+            let screen = screen.clone();
+            let mut master = master.try_clone().expect("the terminal's descriptor");
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while let Ok(read) = master.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    screen.lock().unwrap().extend_from_slice(&buffer[..read]);
+                }
+            })
+        };
+        let shown = || String::from_utf8_lossy(&screen.lock().unwrap()).to_string();
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !shown().contains(prompt) {
+            assert!(
+                Instant::now() < deadline && child.try_wait().unwrap().is_none(),
+                "the prompt never appeared: {}",
+                shown()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        master.write_all(paste.as_bytes()).unwrap();
+        master.write_all(b"\r").unwrap();
+        let success = child.wait().expect("the command finishes").success();
+
+        // The settings the command left on the terminal, read while this
+        // side still holds it open.
+        // SAFETY: termios is plain data that tcgetattr fills in.
+        let mut settings: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut settings) },
+            0
+        );
+        let wanted = libc::ECHO | libc::ICANON | libc::ISIG;
+        let terminal_restored = settings.c_lflag & wanted == wanted;
+
+        // Closing this side's copy of the terminal ends the reader.
+        drop(slave);
+        reader.join().unwrap();
+        PtyRun {
+            screen: shown(),
+            success,
+            terminal_restored,
+        }
+    }
+}
+
 fn passlane_time() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0)
 }
@@ -344,6 +459,92 @@ fn binary_approve_releases_and_replays_exactly_once() {
         "{}",
         String::from_utf8_lossy(&replay.stderr)
     );
+}
+
+/// passlane#100: a response pasted at a prompt never reaches the screen.
+/// The old line editor redrew its prompt per pasted character and left a
+/// partial copy of the wrapped paste behind each time — and its cursor
+/// movements overwrote earlier lines, the master-password prompt
+/// included. Here the terminal is real (a pty) and so is the paste: a
+/// full-length response, several rows long at either width.
+#[cfg(unix)]
+#[test]
+fn a_response_pasted_at_the_approve_prompt_leaves_nothing_on_screen() {
+    for cols in [80u16, 128] {
+        let scratch = Scratch::new();
+        let rid = scratch.emit_request("GitHub", "password");
+        let blob = scratch.page_response(&rid, Decision::Allow);
+        assert!(
+            blob.len() > usize::from(cols) * 3,
+            "the paste wraps over several rows ({} characters)",
+            blob.len()
+        );
+
+        let run = scratch.run_in_pty(&["approve"], cols, "input is not shown", &blob);
+        let screen = &run.screen;
+        assert!(run.success, "{screen}");
+
+        // The prompt, one confirmation line, the command's own output —
+        // each on its own line.
+        let received = format!("Received {} characters.", blob.len());
+        let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+        assert!(
+            lines[0].starts_with("> Paste the approval response"),
+            "{screen}"
+        );
+        assert!(lines[0].ends_with("[input is not shown]:"), "{screen}");
+        assert_eq!(lines[1], received, "{screen}");
+        assert!(lines[2].starts_with("Approved"), "{screen}");
+        assert!(screen.contains("GitHub"), "{screen}");
+
+        // Nothing of the paste, anywhere: no window of it was echoed.
+        for start in (0..blob.len() - 12).step_by(7) {
+            assert!(
+                !screen.contains(&blob[start..start + 12]),
+                "a fragment of the paste is on screen: {screen}"
+            );
+        }
+        // And nothing that moves the cursor: no redraw can land on a
+        // line printed earlier (the prompt before this one).
+        assert!(!screen.contains('\x1b'), "an escape sequence: {screen:?}");
+        assert!(run.terminal_restored, "the terminal echoes again");
+    }
+}
+
+/// An empty line at the prompt cancels: nothing is verified, nothing is
+/// recorded, and the terminal is handed back as it was.
+#[cfg(unix)]
+#[test]
+fn an_empty_line_at_the_approve_prompt_cancels() {
+    let scratch = Scratch::new();
+    let rid = scratch.emit_request("GitHub", "password");
+    let run = scratch.run_in_pty(&["approve"], 80, "input is not shown", "");
+    assert!(!run.success, "{}", run.screen);
+    assert!(run.screen.contains("cancelled"), "{}", run.screen);
+    assert!(!run.screen.contains("Received"), "{}", run.screen);
+    assert!(run.terminal_restored);
+    // The request is still there to be answered.
+    let pending = scratch.run(&["approvals", "pending"]);
+    let out = String::from_utf8_lossy(&pending.stdout);
+    assert!(out.contains(&rid[..8]), "{out}");
+    assert!(!out.contains("granted"), "{out}");
+}
+
+/// Without a terminal there is no prompt to paste at: the command says
+/// how to hand the response over instead of waiting.
+#[test]
+fn approve_without_a_response_or_a_terminal_says_how_to_give_one() {
+    let scratch = Scratch::new();
+    let out = Command::new(env!("CARGO_BIN_EXE_passlane"))
+        .arg("approve")
+        .env("HOME", scratch.keeper.path().join("home"))
+        .env("PASSLANE_APPROVALS_DIR", &scratch.dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--response <BLOB>"), "{stderr}");
 }
 
 #[test]

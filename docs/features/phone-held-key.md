@@ -19,7 +19,8 @@ Pair with the passlane app — open this link there (scan or paste it):
 https://approve.northernpeaks.dev/pair.html#s=…&e=…   ← link (stdout)
 █████▀▀█▀ …                                          ← QR (stderr)
 Confirmation code: 123456-789012 — the app must show the same code …
-Paste the pairing response the app produced (leave empty to cancel): …
+> Paste the pairing response the app produced (leave empty to cancel) [input is not shown]:
+Received 1068 characters.
 Mutual confirmation code: 987654-321098 — does the app show the same
 code? y
 Asking 'anssi-iphone' to create the key for vault 'work'. On that device:
@@ -93,6 +94,27 @@ needs it:
     form a stripped-scheme hand-off leaves — refused with guidance
     naming the app as the link's destination and the bare base64url
     blob this prompt wants instead (#92).
+
+  **The paste is never shown** (#100). A response is several hundred
+  characters — more than one terminal row at any width — and a line
+  editor that redraws its prompt per keystroke left a partial copy of
+  the paste behind for every pasted character, some of them over lines
+  printed earlier. Every long-paste prompt (the approval response, the
+  pairing response of `approvals pair`, the enrollment blob of
+  `approvals enroll`, and `passlane approve` run without `--response`)
+  therefore reads its line the way a password is read: the prompt says
+  `[input is not shown]`, nothing of the paste is written to the
+  terminal, and one line confirms it — `Received 630 characters.` —
+  the count being what tells a truncated paste from a
+  whole one. The blob also stays out of the terminal's scrollback.
+  Enter ends the line, an empty line or Ctrl+C cancels, Backspace and
+  Ctrl+U still correct a mistyped line; the terminal leaves canonical
+  mode for the read, so a paste longer than the kernel's line buffer
+  (1024 bytes on macOS — a pairing response is longer) arrives whole.
+  This is the behavior on Unix builds (macOS, Linux), where the read
+  is done through termios. A non-Unix build (Windows) has no such
+  path and keeps the line-editor prompt: there the paste is echoed,
+  redrawn as before, and lands in scrollback.
   Ceremonies announce their approval count up front (an enrollment is
   "one approval: create the key — answering it re-keys the vault"), and
   the approval page labels each response with the request it answers and

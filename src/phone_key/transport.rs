@@ -198,10 +198,10 @@ impl Terminal for RealTerminal {
     }
 
     fn read_response(&self, prompt: &str) -> Option<String> {
-        match inquire::Text::new(prompt).prompt() {
-            Ok(text) if !text.trim().is_empty() => Some(text),
-            _ => None,
-        }
+        // Read without echo (passlane#100): a response wraps over
+        // several terminal rows, and a redrawing line editor left a
+        // partial copy of it behind per pasted character.
+        crate::ui::paste::read_pasted_line(prompt)
     }
 
     fn note(&self, message: &str) {
