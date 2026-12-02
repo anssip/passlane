@@ -97,10 +97,8 @@ impl PairingUi for TerminalPairingUi {
     }
 
     fn read_response(&self, prompt: &str) -> Option<String> {
-        match inquire::Text::new(prompt).prompt() {
-            Ok(text) if !text.trim().is_empty() => Some(text),
-            _ => None,
-        }
+        // Read without echo, like every long paste (passlane#100).
+        crate::ui::paste::read_pasted_line(prompt)
     }
 
     fn confirm(&self, question: &str) -> bool {

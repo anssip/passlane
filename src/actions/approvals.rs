@@ -286,10 +286,11 @@ pub(crate) fn enroll_approver(
 
     // 2. The page enrolls: ECDH key + passkey, then the binding
     //    assertion over SHA-256(nonce ‖ ECDH public key).
-    let blob =
-        inquire::Text::new("Paste the enrollment blob the page produced (one line of JSON):")
-            .prompt()
-            .map_err(|_| Error::new("enrollment aborted: no enrollment blob was pasted"))?;
+    //    Read without echo, like every long paste (passlane#100).
+    let blob = crate::ui::paste::read_pasted_line(
+        "Paste the enrollment blob the page produced (one line of JSON)",
+    )
+    .ok_or_else(|| Error::new("enrollment aborted: no enrollment blob was pasted"))?;
 
     let label = inquire::Text::new("Label for this approver:")
         .with_default(&origin.rp_id)

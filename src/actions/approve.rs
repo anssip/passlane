@@ -23,22 +23,47 @@ use crate::approvals::{ApproveOutcome, Disposition, ResponseHandoff};
 
 pub struct ApproveAction {
     /// The pasted response envelope, or `@<file>` to read it from a file.
-    response: String,
+    /// `None` when `--response` was not given: the response is then
+    /// asked for at the terminal (passlane#100).
+    response: Option<String>,
 }
 
 impl ApproveAction {
     pub fn new(matches: &ArgMatches) -> Self {
         Self {
-            response: matches
-                .get_one::<String>("response")
-                .cloned()
-                .unwrap_or_default(),
+            response: matches.get_one::<String>("response").cloned(),
         }
     }
 
-    /// The blob itself: pasted directly, or `@file` (scripting and tests).
+    /// The blob itself: given directly, as `@file` (scripting and
+    /// tests), or — without `--response` — pasted at a prompt that does
+    /// not echo it. A response is several hundred characters; pasted
+    /// there it never passes through the shell's line editor, its
+    /// history, or the screen (passlane#100).
     fn response_blob(&self) -> Result<String, Error> {
-        let trimmed = self.response.trim();
+        self.response_blob_with(crate::actions::at_a_terminal(), &|| {
+            crate::ui::paste::read_pasted_line(
+                "Paste the approval response (leave empty to cancel)",
+            )
+        })
+    }
+
+    fn response_blob_with(
+        &self,
+        at_a_terminal: bool,
+        paste: &dyn Fn() -> Option<String>,
+    ) -> Result<String, Error> {
+        let Some(response) = &self.response else {
+            if !at_a_terminal {
+                return Err(Error::new(
+                    "no response given: pass it with --response <BLOB> (or --response @file), \
+                     or run 'passlane approve' at a terminal and paste it at the prompt",
+                ));
+            }
+            return paste()
+                .ok_or_else(|| Error::new("cancelled: no response was given, nothing changed"));
+        };
+        let trimmed = response.trim();
         if let Some(path) = trimmed.strip_prefix('@') {
             std::fs::read_to_string(path)
                 .map_err(|e| Error::new(&format!("could not read the response file '{path}': {e}")))
@@ -219,6 +244,57 @@ impl Action for ApproveAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_paste() -> Option<String> {
+        panic!("no prompt may be shown here")
+    }
+
+    #[test]
+    fn a_given_response_is_used_as_is_or_read_from_its_file() {
+        let action = ApproveAction {
+            response: Some("  blob \n".into()),
+        };
+        for at_a_terminal in [true, false] {
+            assert_eq!(
+                action.response_blob_with(at_a_terminal, &no_paste).unwrap(),
+                "blob"
+            );
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "from-file").unwrap();
+        let action = ApproveAction {
+            response: Some(format!("@{}", file.path().display())),
+        };
+        assert_eq!(
+            action.response_blob_with(false, &no_paste).unwrap(),
+            "from-file"
+        );
+    }
+
+    #[test]
+    fn without_a_response_it_is_pasted_at_the_terminal() {
+        let action = ApproveAction { response: None };
+        assert_eq!(
+            action
+                .response_blob_with(true, &|| Some("pasted".into()))
+                .unwrap(),
+            "pasted"
+        );
+        let cancelled = action.response_blob_with(true, &|| None).unwrap_err();
+        assert!(
+            cancelled.message.contains("cancelled"),
+            "{}",
+            cancelled.message
+        );
+    }
+
+    #[test]
+    fn without_a_response_or_a_terminal_it_says_how_to_give_one() {
+        let action = ApproveAction { response: None };
+        let err = action.response_blob_with(false, &no_paste).unwrap_err();
+        assert!(err.message.contains("--response <BLOB>"), "{}", err.message);
+        assert!(err.message.contains("at a terminal"), "{}", err.message);
+    }
 
     fn handoff(kind: RequestKind) -> ResponseHandoff<'static> {
         let challenge = Box::leak("ab".repeat(32).into_boxed_str());
