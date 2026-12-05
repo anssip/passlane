@@ -120,9 +120,16 @@ In order, that run expects:
    (Settings → Developer → Associated Domains Development, with
    `?mode=developer` on the entitlement's domain), and record here what
    was needed.
-5. Run `passlane approvals enroll` end to end against the default
-   domain, and open the CLI's default links (`hwkey add --phone`, an
-   approval request) in a browser.
+5. Verify the browser side, which is separate from the app-link check
+   in step 4: run `passlane approvals enroll` end to end against the
+   default domain, and open the CLI's default `approve.html` links
+   (`hwkey add --phone`, an approval request) in a desktop browser —
+   the deployed page answers them. On a phone with the app installed
+   the same links open the app instead, by design; the page is still
+   reachable there with long-press → Open in Safari. A pairing link
+   (`passlane approvals pair`, `pair.html`) has no browser side: no
+   page is served at that path, so in a browser it is an error page,
+   and step 4 is its only check.
 6. After that, repeat content deploys are `./deploy.sh` with the default
    profile — the same one-command flow as the first deployment has
    today.
