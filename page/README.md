@@ -52,10 +52,38 @@ real deployment can add a `/approve` → `/approve.html` rewrite later; the
 bytes are the same.
 
 The envelope always rides the URL **fragment**, which browsers never send
-to the host. The domain later serves the app's
-`apple-app-site-association` (see `.well-known/`, placeholder app ID
-until the app ships) so universal links route to the app instead — the
+to the host. The domain also serves the app's
+`apple-app-site-association` (see `.well-known/`), so that on an iPhone
+with the app installed universal links route to the app instead — the
 same envelopes, a different carrier.
+
+### The association file
+
+`.well-known/apple-app-site-association` (passlane#103) is the one file
+iOS reads to decide that a tapped link belongs to the app. It must agree
+with the passlane-ios `project.yml`, which is the source of truth:
+
+- **The app ID** is `V5838KQK7K.com.anssip.passlane` — the development
+  team (`DEVELOPMENT_TEAM`) and the app target's bundle id
+  (`PRODUCT_BUNDLE_IDENTIFIER`). The AutoFill extension
+  (`com.anssip.passlane.autofill`) has no entry: universal links open
+  the containing app, never an extension.
+- **The paths** are exactly `/approve.html` and `/pair.html`, the two
+  the app's link parser (`App/ApprovalLink.swift`) answers.
+  `/enroll.html` is deliberately absent — the app refuses it, and it
+  must keep opening in the browser, where the page enrolls. A path
+  added here without the app handling it sends taps to an app that
+  rejects them.
+- **No `webcredentials`.** The app's Associated Domains entitlement is
+  `applinks:approve.northernpeaks.dev` only: it does not share this
+  domain's passkeys or passwords, and the AutoFill extension is a
+  credential provider, which needs no association. The page's own
+  passkey is the browser's.
+
+`tests/run.mjs` pins all three. The file ships with every deploy, to
+either domain; only `approve.northernpeaks.dev` is in the app's
+entitlement, so only there does it route links. Apple's CDN caches it,
+so a change reaches devices with a delay.
 
 ## Getting the blob back to the terminal
 

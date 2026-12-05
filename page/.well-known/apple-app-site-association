@@ -3,19 +3,13 @@
     "details": [
       {
         "appIDs": [
-          "TEAMID.anssip.passlane.app"
+          "V5838KQK7K.com.anssip.passlane"
         ],
         "components": [
-          { "/": "/approve*" },
-          { "/": "/enroll*" },
-          { "/": "/pair*" }
+          { "/": "/approve.html" },
+          { "/": "/pair.html" }
         ]
       }
-    ]
-  },
-  "webcredentials": {
-    "apps": [
-      "TEAMID.anssip.passlane.app"
     ]
   }
 }

@@ -14,7 +14,7 @@ zone lives. The same script deploys either domain.
 
 | Deployment | Command | State |
 | ---------- | ------- | ----- |
-| `approve.northernpeaks.dev` (canonical) | `AWS_PROFILE=anssi-admin ./deploy.sh` | **Runbook, not yet provisioned** — see below |
+| `approve.northernpeaks.dev` (canonical) | `AWS_PROFILE=anssi-admin ./deploy.sh` | **Runbook, not yet provisioned** — the content is ready (the association file carries the real app ID, passlane#103); see below |
 | `approve.anssipiirainen.com` (first) | `./deploy.sh --domain approve.anssipiirainen.com` | Live; repeat deploys work with the default profile |
 
 ## One-time / every deploy
@@ -109,16 +109,33 @@ In order, that run expects:
    iOS Safari), and the `apple-app-site-association` content type —
    stage 5 checks it, and universal links (the app's `pair.html` /
    `approve.html` entry points) depend on it.
-4. After that, repeat content deploys are `./deploy.sh` with the default
+4. Verify the universal links on an iPhone, with a build from current
+   passlane-ios `main` installed: tap a pairing link and an approval
+   link from Notes or Messages (a link typed into Safari's address bar
+   never opens an app) — each opens the app at the right step. The
+   association file is already the real one
+   (`V5838KQK7K.com.anssip.passlane`, `/approve.html` and `/pair.html`;
+   see the README), so the first deploy ships it. Apple's CDN caches the
+   file: allow for a delay, or bypass the CDN on a development build
+   (Settings → Developer → Associated Domains Development, with
+   `?mode=developer` on the entitlement's domain), and record here what
+   was needed.
+5. Run `passlane approvals enroll` end to end against the default
+   domain, and open the CLI's default links (`hwkey add --phone`, an
+   approval request) in a browser.
+6. After that, repeat content deploys are `./deploy.sh` with the default
    profile — the same one-command flow as the first deployment has
    today.
 
-What remains after the run: nothing in this repo — the CLI already
-defaults to the domain, and the app's accept-list switch is tracked in
-the passlane-ios repo. Until the run happens, default links
-(`pair.html`, `approve.html`) point at a domain that does not answer
-yet; the deployed page stays reachable at `approve.anssipiirainen.com`
-via `--page`.
+What remains after the run (passlane#103): this section and the table
+above become a record of what was done; the passlane-ios docs stop
+saying that links do not open the app (`docs/device-testing.md`, its
+`AGENTS.md`); and the fate of `approve.anssipiirainen.com` is decided
+and written down here. The CLI already defaults to the domain and the
+app already accepts it (passlane-ios#13). Until the run happens,
+default links (`pair.html`, `approve.html`) point at a domain that does
+not answer yet; the deployed page stays reachable at
+`approve.anssipiirainen.com` via `--page`.
 
 ## After deploying
 
