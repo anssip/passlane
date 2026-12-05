@@ -661,6 +661,34 @@ if (process.argv.includes("--write-fixture")) {
     assertEq(pk.answerForDecision("allow", null), null, "an allow without an answer carries none");
   });
 
+  // The universal-link association file (passlane#103). It is static
+  // JSON nothing else parses before Apple's CDN does, and a mistake in
+  // it fails silently on the phone: links simply open Safari. So its
+  // shape is pinned here against what the iOS app declares and parses
+  // (passlane-ios project.yml and App/ApprovalLink.swift).
+  pureTest("the association file names the real app and exactly the paths the app parses (passlane#103)", () => {
+    const text = readFileSync(join(page, ".well-known", "apple-app-site-association"), "utf8");
+    const aasa = JSON.parse(text);
+    // <team id>.<bundle id> of the app target: DEVELOPMENT_TEAM and
+    // PRODUCT_BUNDLE_IDENTIFIER in passlane-ios project.yml.
+    const APP_ID = "V5838KQK7K.com.anssip.passlane";
+    assertEq(text.includes("TEAMID"), false, "no placeholder team id");
+    assertEq(Object.keys(aasa).join(","), "applinks", "applinks only: the app has no webcredentials entitlement");
+    assertEq(aasa.applinks.details.length, 1, "one app");
+    const [detail] = aasa.applinks.details;
+    // The AutoFill extension (….autofill) is deliberately absent:
+    // universal links go to the containing app.
+    assertEq(detail.appIDs.join(","), APP_ID, "the app's ID, and no other");
+    // ApprovalLink.parse answers approve.html and pair.html on this
+    // host and refuses everything else — enroll.html above all, which
+    // must keep opening in the browser: the page enrolls there.
+    const paths = detail.components.map((c) => {
+      assertEq(Object.keys(c).join(","), "/", "path-only components");
+      return c["/"];
+    });
+    assertEq(paths.sort().join(","), "/approve.html,/pair.html", "the app's two entry points");
+  });
+
   let purePassed = 0;
   let pureFailed = 0;
   for (const r of pure) {
